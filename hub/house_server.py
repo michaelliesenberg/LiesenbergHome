@@ -2971,6 +2971,11 @@ def water_salt(body: WaterSalt, p=Depends(can_edit)):
     return _judo_call(judo.set_salt, body.kg)
 
 
+@app.post("/api/water/salt_error_ok")
+def water_salt_error_ok(p=Depends(can_edit)):
+    return judo.salt_error_ok()
+
+
 @app.post("/api/water/lock_ok")
 def water_lock_ok(p=Depends(can_edit)):
     """„Wasser läuft“: Verdacht auf Leckageschutz-Sperre verwerfen (ab Hub 2.55)."""

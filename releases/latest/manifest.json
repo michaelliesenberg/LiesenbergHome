@@ -1,8 +1,8 @@
 {
  "name": "liesenberg-home-hub",
- "version": "2.64.0",
- "file": "hub-2.64.0.tar.gz",
- "sha256": "19c26b857b1bb966476d0653a2db9ab9718aa499ed9d80ea007dcf749cd15d30",
+ "version": "2.64.1",
+ "file": "hub-2.64.1.tar.gz",
+ "sha256": "ba2c04ded6cb0eb8e121709609a9a67b8de82cf97f7c976566f0dbae705aa2c0",
  "files": [
   "appliance_learn.py",
   "attention.py",
@@ -60,5 +60,5 @@
   "wind_gate.py"
  ],
  "notes": "",
- "created": 1796304628
+ "created": 1796306977
 }

@@ -106,6 +106,7 @@ class Judo:
         self.info = {}                         # type, number, version
         self.live = {}                         # total_l, soft_l, salt_g, salt_days, hardness, updated
         os.makedirs(DIR, exist_ok=True)
+        self._bg = start                       # Schreibbefehle im Hintergrund (Tests: direkt)
         self.st = self._load()                 # valve, vacation, days{iso: liter}, day_start{date,total}, flow[], notes
         if start:
             threading.Thread(target=self._loop, daemon=True).start()
@@ -429,31 +430,61 @@ class Judo:
         return self.state()
 
     def set_salt(self, kg):
-        """Salz nachgefüllt: neuen Vorrat (kg, absolut) an die Anlage schreiben und zur Kontrolle zurücklesen."""
+        """Salz nachgefüllt: neuen Vorrat (kg, absolut) an die Anlage schreiben.
+
+        Antwortet sofort (die Anlage braucht wegen der 10-s-Grenze für Schreiben + Zurücklesen gut 20 s, so lange
+        wartet die App nicht). Schreiben und Kontrolle laufen im Hintergrund; schlägt das fehl, steht es in
+        st["salt_error"] und als Hinweis „Aktion nötig“ auf der Startseite (ab Hub 2.64.1).
+        """
         try:
             g = int(round(float(kg) * 1000))
         except (TypeError, ValueError):
             raise JudoError("ungültige Salzmenge")
         if not 0 < g <= SALT_MAX_KG * 1000:
             raise JudoError(f"Salzmenge muss zwischen 0 und {SALT_MAX_KG} kg liegen")
-        self._command("5600" + g.to_bytes(2, "little").hex())
-        self._urgent += 1                      # Rücklesen vor der nächsten Hintergrund-Abfrage
-        try:
-            salt_g, salt_days = parse_salt(self._request("GET", "5600", expect=False))
-        finally:
-            self._urgent -= 1
-        if salt_g is not None and abs(salt_g - g) > 500:
-            raise JudoError(f"Anlage hat den Salzvorrat nicht übernommen (meldet {salt_g / 1000:.1f} kg)")
         with self._lock:
             lv = dict(self.live)
-            lv.update(salt_g=salt_g if salt_g is not None else g, salt_days=salt_days)
+            lv.update(salt_g=g)
             self.live = lv
             self.st["salt_set_kg"] = round(g / 1000, 1)
             self.st["salt_set_ts"] = int(self.clock())
-            if salt_days is None or salt_days > SALT_WARN_DAYS:
+            self.st["salt_pending"] = True
+            self.st["salt_error"] = None
+            self._save()
+        if self._bg:
+            threading.Thread(target=self._write_salt, args=(g,), daemon=True).start()
+        else:
+            self._write_salt(g)
+        return self.state()
+
+    def _write_salt(self, g):
+        err, salt_g, salt_days = None, None, None
+        self._urgent += 1                      # Hintergrund-Abfragen warten
+        try:
+            self._request("POST", "5600" + g.to_bytes(2, "little").hex(), expect=False)
+            salt_g, salt_days = parse_salt(self._request("GET", "5600", expect=False))
+            if salt_g is not None and abs(salt_g - g) > 500:
+                err = f"Die Anlage hat den Salzvorrat nicht übernommen (meldet {salt_g / 1000:.1f} kg)."
+        except JudoError as e:
+            err = f"Salzvorrat konnte nicht gesetzt werden: {e}"
+        finally:
+            self._urgent -= 1
+        with self._lock:
+            self.st["salt_pending"] = False
+            self.st["salt_error"] = err
+            lv = dict(self.live)
+            if salt_g is not None:
+                lv.update(salt_g=salt_g, salt_days=salt_days)
+            self.live = lv
+            if not err and (salt_days is None or salt_days > SALT_WARN_DAYS):
                 self.st["notes"].pop("salt", None)   # nächste Erinnerung darf wieder kommen
             self._save()
-        print(f"[JUDO] Salzvorrat auf {g / 1000:.1f} kg gesetzt (Reichweite {salt_days} Tage)", flush=True)
+        print(f"[JUDO] Salzvorrat {g / 1000:.1f} kg: " + (err or f"übernommen (Reichweite {salt_days} Tage)"), flush=True)
+
+    def salt_error_ok(self):
+        with self._lock:
+            self.st["salt_error"] = None
+            self._save()
         return self.state()
 
     # ---- Auswertung (Tag / Monat / Jahr) und Kosten
@@ -534,6 +565,7 @@ class Judo:
             "valve": self.st.get("valve"), "valve_ts": self.st.get("valve_ts"), "vacation": self.st.get("vacation"),
             "suspect_lock": self.st.get("suspect_lock"),
             "salt_set_kg": self.st.get("salt_set_kg"), "salt_set_ts": self.st.get("salt_set_ts"),
+            "salt_pending": bool(self.st.get("salt_pending")), "salt_error": self.st.get("salt_error"),
             "updated": lv.get("updated"), "history": self.history(30),
         }
 

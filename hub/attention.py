@@ -68,7 +68,14 @@ def water_items(s, can_edit, now=None, leak_hours=2):
             "water.leak", "water", "critical", "exclamationmark.triangle.fill", f"Wasser läuft seit über {h} Stunden",
             f"Ununterbrochener Verbrauch seit {_hm(since)} Uhr – vielleicht ein Leck oder ein offener Hahn.",
             open="water", since=since, action=CLOSE_WATER if can_edit else None))
+    if s.get("salt_error"):                         # ab Hub 2.64.1: „Salz nachgefüllt“ hat nicht geklappt
+        out.append(item(
+            "water.salt_error", "water", "warning", "cube.fill", "Salzvorrat nicht übernommen",
+            s["salt_error"] + " Bitte am Gerät eintragen oder in der App nochmal versuchen.", open="water",
+            dismiss={"label": "OK", "method": "POST", "path": "/api/water/salt_error_ok", "body": {}} if can_edit else None))
     days = s.get("salt_days")
+    if s.get("salt_pending"):
+        days = None
     if days is not None and 0 <= days <= SALT_WARN_DAYS:
         out.append(item(
             "water.salt", "water", "warning" if days <= SALT_CRIT_DAYS else "info", "cube.fill", "Salz nachfüllen",
