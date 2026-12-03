@@ -8,6 +8,8 @@ Register (aus JUDOs eigener HA-Integration JUDO1936/judo-isoft_PRO-hacs und mibr
   FF00 Gerätetyp (1 Byte) · 0600 Gerätenummer (4 Byte LE) · 0100 Softwarestand
   2800 Gesamtwasser (Liter, 4 Byte LE) · 2900 Weichwasser (Liter, 4 Byte LE)
   5100 Wunsch-Resthärte °dH (1 Byte) · 5600 Salz: Byte 0-1 Vorrat g (LE), Byte 2-3 Reichweite Tage (LE)
+  5600 + 2 Byte LE (g) Salzvorrat setzen – nach dem Nachfüllen (JUDO-Doku „RESTAPI Kommandos Gerätetypen“ SW 3.07,
+       für i-soft / i-soft SAFE+ / K / K SAFE+; i-soft PRO kann nur lesen) · ab Hub 2.64
   3C00 Leckageschutz: Wasser ZU · 3D00 Wasser AUF · 4100/4200 Urlaubsmodus an/aus · 350000 Regeneration starten
 
 Die Anlage meldet den Ventilzustand über diese API nicht zuverlässig zurück. Der Hub merkt sich deshalb,
@@ -43,6 +45,7 @@ GAP = 11.0                 # Sekunden zwischen zwei Anfragen (Firmware-Grenze ~1
 POLL = 300                 # alle 5 Minuten Zähler + Salz lesen
 KEEP_DAYS = 800             # Tageswerte (Vorjahresvergleich)
 KEEP_HOURS_DAYS = 400       # Tageskurven
+SALT_MAX_KG = 65            # Register 5600 hat 2 Byte Gramm (max. 65 535 g)
 SALT_WARN_DAYS = 7         # ab dieser Reichweite (Tage) einmal am Tag erinnern
 LEAK_HOURS = 2             # so lange ununterbrochen Wasser → Leck-Verdacht
 LEAK_MIN_L_PER_POLL = 1    # „läuft“ = mindestens 1 Liter pro 5 Minuten
@@ -425,6 +428,34 @@ class Judo:
         self._command("350000")
         return self.state()
 
+    def set_salt(self, kg):
+        """Salz nachgefüllt: neuen Vorrat (kg, absolut) an die Anlage schreiben und zur Kontrolle zurücklesen."""
+        try:
+            g = int(round(float(kg) * 1000))
+        except (TypeError, ValueError):
+            raise JudoError("ungültige Salzmenge")
+        if not 0 < g <= SALT_MAX_KG * 1000:
+            raise JudoError(f"Salzmenge muss zwischen 0 und {SALT_MAX_KG} kg liegen")
+        self._command("5600" + g.to_bytes(2, "little").hex())
+        self._urgent += 1                      # Rücklesen vor der nächsten Hintergrund-Abfrage
+        try:
+            salt_g, salt_days = parse_salt(self._request("GET", "5600", expect=False))
+        finally:
+            self._urgent -= 1
+        if salt_g is not None and abs(salt_g - g) > 500:
+            raise JudoError(f"Anlage hat den Salzvorrat nicht übernommen (meldet {salt_g / 1000:.1f} kg)")
+        with self._lock:
+            lv = dict(self.live)
+            lv.update(salt_g=salt_g if salt_g is not None else g, salt_days=salt_days)
+            self.live = lv
+            self.st["salt_set_kg"] = round(g / 1000, 1)
+            self.st["salt_set_ts"] = int(self.clock())
+            if salt_days is None or salt_days > SALT_WARN_DAYS:
+                self.st["notes"].pop("salt", None)   # nächste Erinnerung darf wieder kommen
+            self._save()
+        print(f"[JUDO] Salzvorrat auf {g / 1000:.1f} kg gesetzt (Reichweite {salt_days} Tage)", flush=True)
+        return self.state()
+
     # ---- Auswertung (Tag / Monat / Jahr) und Kosten
     @staticmethod
     def cost(liters, days, prices):
@@ -502,6 +533,7 @@ class Judo:
             "salt_days": lv.get("salt_days"), "hardness": lv.get("hardness"),
             "valve": self.st.get("valve"), "valve_ts": self.st.get("valve_ts"), "vacation": self.st.get("vacation"),
             "suspect_lock": self.st.get("suspect_lock"),
+            "salt_set_kg": self.st.get("salt_set_kg"), "salt_set_ts": self.st.get("salt_set_ts"),
             "updated": lv.get("updated"), "history": self.history(30),
         }
 

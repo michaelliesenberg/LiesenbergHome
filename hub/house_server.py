@@ -20,7 +20,7 @@ App-API (Authorization: Bearer <persönlicher Schlüssel>):
   GET  /api/backup                 – komplette Sicherung als .tgz (nur Besitzer)
   GET  /api/hub/version · POST /api/hub/update – Version prüfen / aktualisieren (Update: Besitzer + Vollzugriff)
   GET  /api/doorbird · (Gesichtserkennung für den Push-Text: faces.py) · /api/doorbird/snapshot/{id} · /api/doorbird/live · POST /api/doorbird/test · POST /api/doorbird/chime/test – Türklingel (DoorBird) + Gong auf den HomePods
-  GET  /api/water · POST /api/water/valve {"open"} · /api/water/vacation {"on"} · /api/water/regenerate – Enthärtung (JUDO)
+  GET  /api/water · POST /api/water/valve {"open"} · /api/water/vacation {"on"} · /api/water/regenerate · /api/water/salt {"kg"} – Enthärtung (JUDO)
   GET  /api/water/summary?period=day|month|year&date= · GET/PUT /api/water/prices (€/m³ Wasser, Abwasser, Grundgebühr/Jahr)
   POST /api/water/lock_ok – Verdacht „Leckageschutz hat abgesperrt“ verwerfen (ab 2.55)
   GET  /api/attention – „Aktion nötig“-Liste für die Startseite (attention.py, ab 2.55)
@@ -2958,6 +2958,17 @@ def water_prices_set(body: WaterPrices, p=Depends(can_edit)):
 @app.post("/api/water/regenerate")
 def water_regenerate(p=Depends(can_edit)):
     return _judo_call(judo.regenerate)
+
+
+class WaterSalt(BaseModel):
+    kg: float
+
+
+@app.post("/api/water/salt")
+def water_salt(body: WaterSalt, p=Depends(can_edit)):
+    """Salz nachgefüllt: neuen Salzvorrat in kg an die JUDO schreiben (ab Hub 2.64)."""
+    print(f"[JUDO] Salz nachgefüllt ({body.kg} kg) durch {p.get('name')}", flush=True)
+    return _judo_call(judo.set_salt, body.kg)
 
 
 @app.post("/api/water/lock_ok")
