@@ -1,9 +1,10 @@
 {
  "name": "liesenberg-home-hub",
- "version": "2.64.1",
- "file": "hub-2.64.1.tar.gz",
- "sha256": "ba2c04ded6cb0eb8e121709609a9a67b8de82cf97f7c976566f0dbae705aa2c0",
+ "version": "2.65.0",
+ "file": "hub-2.65.0.tar.gz",
+ "sha256": "cbaad6d2098f8e9b6bb9d1d20a2db7ad6ecc012cdaf4882ed46c60636d875e06",
  "files": [
+  "VERSION",
   "appliance_learn.py",
   "attention.py",
   "away_clean.py",
@@ -40,6 +41,7 @@
   "music.py",
   "nightheat.py",
   "notifier.py",
+  "oven_timer.py",
   "people.py",
   "planner.py",
   "producers.py",
@@ -56,9 +58,8 @@
   "vacation.py",
   "vacuum_schedule.py",
   "vacuums.py",
-  "VERSION",
   "wind_gate.py"
  ],
  "notes": "",
- "created": 1796306977
+ "created": 1796372568
 }

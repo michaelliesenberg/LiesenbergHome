@@ -910,11 +910,19 @@ smartstart.surplus_fn = _surplus_w   # Auto-Start über Home Connect
 homeconnect.on_event = lambda ha, title, body: push.send("washer", f"{_smartstart.label(ha)}: {title}", body) \
     if globals().get("push") is not None and push.configured else None
 
+import oven_timer as _oven_timer  # noqa: E402
+
+oven_timer = _oven_timer.OvenTimer(
+    homeconnect, lambda title, body: push.send("washer", title, body)
+    if globals().get("push") is not None and push.configured else None)
+
 
 @app.get("/api/hc/{ha_id}")
 def hc_detail(ha_id: str, fresh: bool = False, p=Depends(person)):
     try:
-        return homeconnect.detail(ha_id, fresh=fresh)
+        out = dict(homeconnect.detail(ha_id, fresh=fresh))
+        out["timer"] = oven_timer.get(ha_id)      # geplanter Start (Backofen-Startzeit, seit 2.65)
+        return out
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -952,6 +960,39 @@ def hc_action(ha_id: str, body: HCAction, p=Depends(can_edit)):
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
     print(f"[HAUSGERÄTE] {p['name']}: {body.action} {body.key or ''} {body.value or ''}", flush=True)
+    return {"ok": True}
+
+
+class HCTimer(BaseModel):
+    key: str                        # Programm-Schlüssel
+    options: dict | None = None     # {Optionsschlüssel: Wert}, z. B. Temperatur + Dauer
+    startAt: float | None = None    # Startzeit (Unix-Sekunden) …
+    readyAt: float | None = None    # … oder Fertig-Zeit (dann Dauer nötig)
+    duration: int | None = None     # Sekunden; sonst aus options[BSH.Common.Option.Duration]
+    programName: str | None = None
+
+
+@app.get("/api/hc/{ha_id}/timer")
+def hc_timer_get(ha_id: str, p=Depends(person)):
+    return {"timer": oven_timer.get(ha_id)}
+
+
+@app.post("/api/hc/{ha_id}/timer")
+def hc_timer_set(ha_id: str, body: HCTimer, p=Depends(can_edit)):
+    """Backofen zu einer Uhrzeit starten („Start um" oder „Fertig um" + Dauer) – der Hub startet selbst."""
+    try:
+        job = oven_timer.schedule(ha_id, body.key, body.options, start_at=body.startAt, ready_at=body.readyAt,
+                                  duration=body.duration, program_name=body.programName, by=p["name"])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "timer": job}
+
+
+@app.delete("/api/hc/{ha_id}/timer")
+def hc_timer_cancel(ha_id: str, p=Depends(can_edit)):
+    job = oven_timer.cancel(ha_id)
+    if job:
+        print(f"[OFEN-TIMER] {p['name']}: Startzeit für {job.get('name')} gelöscht", flush=True)
     return {"ok": True}
 
 
