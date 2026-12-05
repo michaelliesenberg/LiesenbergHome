@@ -9,7 +9,8 @@ wx_alert / wx_rain / wx_gust (Wetter: DWD-Warnung, Regen in Kürze, Sturmböen �
 solar (Sonnenstrom übrig), monthly (Monatsbericht), cheap (Billigstrom, nur dynamischer Tarif),
 wx_frost (Frost), garden (Gieß-Hinweis), maint (Wartung fällig – maintenance.py),
 door (Es klingelt – DoorBird, mit Bild: doorbird.py),
-water (Enthärtung: Salz nachfüllen, Wasser läuft seit Stunden – judo.py).
+water (Enthärtung: Salz nachfüllen, Wasser läuft seit Stunden – judo.py),
+gate (Tor-Pico offline / keine Lichtschranke – gate_pico.py; die App hat keinen Schalter dafür, also immer an).
 """
 import base64
 import json
@@ -21,7 +22,7 @@ from hub_config import DATA_DIR
 
 KEY_FILE = os.path.join(DATA_DIR, "apns.p8")
 DEV_FILE = os.path.join(DATA_DIR, "push.json")
-TOPICS = ("washer", "car", "weekly", "smart", "wx_alert", "wx_rain", "wx_gust", "vacuum", "mower", "solar", "monthly", "cheap", "wx_frost", "garden", "maint", "door", "water")
+TOPICS = ("washer", "car", "weekly", "smart", "wx_alert", "wx_rain", "wx_gust", "vacuum", "mower", "solar", "monthly", "cheap", "wx_frost", "garden", "maint", "door", "water", "gate")
 BUNDLE = "biz.liesenberg.home"
 
 

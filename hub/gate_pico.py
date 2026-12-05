@@ -21,28 +21,68 @@ Einstellung in config.json (Standard aus – andere Installationen haben keinen 
                 "push_photocell": false}
   enabled = nur abfragen und unter /api/gate/pico zeigen (Test). Erst use_for_gate = true lässt die Rückmeldung in die
   Torstellung (Fußgänger, Tor zu, Windalarm) einfließen – Michael 21.11.: erst testen, nichts ersetzen.
+
+Seit Hub 2.66.0 (Michael 5.12.): ZWEI Tor-Picos (Süd = Quelle der Lichtschranke für beide Tore, Nord = Partner) –
+config.json „gate_picos“: {"sued": {...}, "nord": {...}} (gleiche Felder wie oben; das alte „gate_pico“ gilt weiter für
+sein Tor). Neu je Pico:
+  * Mitteilung (Thema „gate“, zeitkritisch, an alle mit Tor-Recht), wenn der Pico „offline_push_s“ (60) Sekunden nicht
+    antwortet – auch direkt nach dem Hub-Start – oder wenn Nord meldet, dass von Süd nichts mehr kommt
+    (photocell_source_ok = false, Firmware 2.4.0). Erinnerung alle „offline_repeat_h“ (6) Stunden, „wieder da“ bei Rückkehr.
+  * Befehle über den Hub: POST <url>/command/open|close|stop. Stopp nur, wenn der Pico „Motor läuft“ meldet (ein Stopp
+    ist dort ein Start-Impuls – im Stand würde er das Tor starten); der Pico prüft das selbst noch einmal.
+    Bei unterbrochener Lichtschranke lehnt der Pico Zu mit HTTP 409 ab → Meldung in der App.
+  * Ist Nord nicht eingestellt, übernimmt der Hub die Partner-Adresse, die Süd in /status meldet (photocell_detail.peer.ip).
 """
 import json
+import os
 import threading
 import time
+import urllib.error
 import urllib.request
 
 DEFAULT = {"enabled": False, "url": "", "gate": "sued", "interval": 1.0, "timeout": 2.0, "push_photocell": False,
-           "use_for_gate": False}
+           "use_for_gate": False, "pedestrian_pico": False, "travel": 40, "push_offline": True, "offline_push_s": 60, "offline_repeat_h": 6, "commands": True}
+CMD_TIMEOUT = 4.0
+CMDS = {"auf": "open", "open": "open", "zu": "close", "close": "close", "stopp": "stop", "stop": "stop"}
+CMD_TEXT = {"open": "Auf", "close": "Zu", "stop": "Stopp"}
 FRESH = 5.0              # so lange gilt die letzte Antwort als aktuell
 OFFLINE_AFTER = 3        # so viele Fehlversuche hintereinander → offline
 BACKOFF = (1, 2, 5, 10, 30)
 EVENTS = 30
 
 TEXT = {"open": "Offen", "closed": "Geschlossen", "between": "Zwischenstellung", "error": "Rückmeldung unklar",
-        "unknown": "unbekannt"}
-MOTION_TEXT = {"opening": "Öffnet…", "closing": "Schließt…"}
+        "unknown": "Stellung unbekannt"}
+MOTION_TEXT = {"opening": "Öffnet…", "closing": "Schließt…", "running": "Motor läuft…"}
+
+
+def _base(url):
+    u = (url or "").strip().rstrip("/")
+    if u and not u.startswith("http"):
+        u = "http://" + u
+    return u
 
 
 def _fetch(url, timeout):
-    req = urllib.request.Request(url.rstrip("/") + "/status", headers={"Accept": "application/json"})
+    req = urllib.request.Request(_base(url) + "/status", headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _post(url, cmd, timeout, token=None):
+    """POST <url>/command/<cmd> → (HTTP-Status, JSON). HTTP-Fehler (z. B. 409 Lichtschranke) kommen als Status zurück."""
+    h = {"Accept": "application/json", "Content-Length": "0"}
+    if token:
+        h["X-Auth-Token"] = token
+    req = urllib.request.Request(_base(url) + "/command/" + cmd, data=b"", method="POST", headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8", "replace") or "{}")
+        except ValueError:
+            body = {}
+        return e.code, body
 
 
 def derive(st):
@@ -58,7 +98,7 @@ def derive(st):
         position = "open"
     elif c:
         position = "closed"
-    elif raw_pos in ("between", "opening", "closing"):
+    elif raw_pos in ("between", "opening", "closing", "stopped_between", "moving"):
         position = "between"
     else:
         position = "unknown"
@@ -66,6 +106,11 @@ def derive(st):
     if m is None and raw_pos in ("opening", "closing"):
         m = raw_pos
     motion = m if m in ("opening", "closing") else "stopped" if m is None else "unknown"
+    mr = st.get("motor_running")                      # Firmware 2.4.0: Kondensatormotor, nur läuft ja/nein
+    if mr is True and motion not in ("opening", "closing"):
+        motion = raw_pos if raw_pos in ("opening", "closing") else "running"   # fw 2.5.0 kennt die Richtung
+    elif mr is False:
+        motion = "stopped"
     pb = st.get("photocell_blocked")
     photocell = None if pb is None else ("blocked" if pb else "clear")
     return {"position": position, "motion": motion, "photocell": photocell}
@@ -73,7 +118,7 @@ def derive(st):
 
 def feedback_of(d):
     """Abgeleiteter Zustand → Rückmeldung fürs GateModel {"pos": 0/1/None, "dir": 1/-1/0} oder None (unklar)."""
-    if d["position"] == "error" or d["motion"] == "unknown":
+    if d["position"] == "error" or d["motion"] in ("unknown", "running"):
         return None
     if d["motion"] == "opening":
         return {"pos": None, "dir": 1}
@@ -95,10 +140,30 @@ def text_of(d):
 
 
 class GatePico:
-    def __init__(self, cfg_fn, model_fn, push_fn=None, fetch=_fetch, clock=time.time, sleep_fn=time.sleep):
-        """cfg_fn() → config.json „gate_pico“; model_fn(gate_key) → (GateModel, Tor-Name) oder (None, None)."""
+    def __init__(self, cfg_fn, model_fn, push_fn=None, fetch=_fetch, clock=time.time, sleep_fn=time.sleep,
+                 alert_fn=None, post=_post, key=None, name_fn=None, state_dir=None):
+        """cfg_fn() → config.json „gate_pico“; model_fn(gate_key) → (GateModel, Tor-Name) oder (None, None).
+        alert_fn(title, body) → Ausfall-Mitteilung; key = Tor (sued/nord), sonst aus der Einstellung."""
         self.cfg_fn, self.model_fn, self.push_fn = cfg_fn, model_fn, push_fn
         self.fetch, self.clock, self.sleep_fn = fetch, clock, sleep_fn
+        self.alert_fn, self.post, self.key, self.name_fn = alert_fn, post, key, name_fn
+        self.state_dir = state_dir
+        self._down_since = self.clock()      # gilt ab Hub-Start: nie erreicht = auch ein Ausfall
+        self._src_bad_since = None           # Nord: „von Süd kommt nichts“ seit
+        self._alerted = {}                   # Art (offline/source) → letzte Mitteilung
+        self.last_cmd = None
+        self.last_stop = None                # {"time": Hub-Zeit, "reason"} – Pico-Uhr ist evtl. ohne NTP falsch
+        self._prev_stop = None
+        self._stop_init = False              # erster /status nach Hub-Start gesehen?
+        # Stellung lernen (Michael 5.12.): ohne Endschalter am Pico gilt – läuft der Motor nach „Zu“, schließt das Tor;
+        # hört er von selbst auf (kein Stopp-Impuls in der Fahrt), ist es zu. Genauso beim Öffnen.
+        self.learned = self._load_learned()  # {"pos": open|closed|between|None, "dir": 1|-1|None, "at"}
+        self._run_since = None               # Motor läuft seit
+        self._run_dir = None                 # Richtung dieser Fahrt (+1 auf, -1 zu, None unbekannt)
+        self._pending = None                 # (Richtung, Zeit) eigener Auf/Zu-Befehl
+        self._stop_at = None                 # letzter gesehener Stopp-Impuls (Lichtschranke, Funk, App)
+        self.live_pos = {"open": 1.0, "closed": 0.0}.get(self.learned.get("pos"))   # 0 zu … 1 offen (für die Animation)
+        self._live_at = None
         self._lock = threading.RLock()
         self.status = None            # letzte Pico-Antwort (roh)
         self.derived = None
@@ -137,7 +202,7 @@ class GatePico:
     def _attach(self):
         """Rückmeldung an die Torstellung des eingestellten Tors hängen (Fußgänger-Ablauf und Tor Süd/Nord teilen sie)."""
         try:
-            model, _ = self.model_fn(self.cfg().get("gate") or "sued")
+            model, _ = self.model_fn(self.gate_key())
         except Exception:
             model = None
         if model is not self._model:
@@ -175,14 +240,43 @@ class GatePico:
                 self.error = str(e)[:160]
                 if was and not self.online():
                     self._event("offline", self.error)
-                    print(f"[TOR-PICO] offline: {self.error}", flush=True)
+                    print(f"[TOR-PICO] {self.gate_name()} offline: {self.error}", flush=True)
+                if self._down_since is None:
+                    self._down_since = self.last_ok or self.clock()
+                self._src_bad_since = None
+                self._check_alerts()
             return False
         now = self.clock()
         with self._lock:
             was_online = self.online(now)
             prev = self.derived
             d = derive(st)
+            self._down_since = None
+            ls = st.get("last_stop")
+            first_status = not self._stop_init
+            self._stop_init = True
+            if isinstance(ls, dict) and ls != self._prev_stop:
+                first = first_status
+                # Erster Abruf nach Hub-Start: Pico-Zeit übernehmen; danach zählt die Hub-Uhr (Pico evtl. ohne NTP).
+                t = now
+                if first:
+                    pt = ls.get("time")
+                    t = pt if isinstance(pt, (int, float)) and abs(now - pt) < 86400 else None   # Pico-Uhr unplausibel
+                self.last_stop = {"time": t, "reason": ls.get("reason")}
+                if not first:
+                    self._event("stop", f"Stopp: {ls.get('reason') or '?'}")
+                    self._stop_at = now
+                self._prev_stop = ls
+            d = self._learn(d, now)
+            self._update_live(d, st, now)
             self.status, self.derived, self.last_ok, self.fails, self.error = st, d, now, 0, None
+            if st.get("photocell_source_ok") is False and (st.get("photocell_detail") or {}).get("role") == "peer":
+                if self._src_bad_since is None:
+                    self._src_bad_since = now
+                    self._event("source", "Keine Lichtschranken-Meldung vom Partner-Pico")
+            else:
+                self._src_bad_since = None
+            self._check_alerts()
             if not was_online:
                 self._event("online", f"Firmware {st.get('version') or '?'}")
                 print(f"[TOR-PICO] online, Firmware {st.get('version')}: {text_of(d)}", flush=True)
@@ -212,6 +306,288 @@ class GatePico:
                         except Exception as e:
                             print(f"[TOR-PICO] Mitteilung: {e}", flush=True)
         return True
+
+    # ---- Stellung lernen
+    def _learn_path(self):
+        if not self.state_dir:
+            return None
+        return os.path.join(self.state_dir, f"gate-pico-{self.gate_key()}.json")
+
+    def _load_learned(self):
+        try:
+            with open(self._learn_path()) as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return {"pos": d.get("pos"), "dir": d.get("dir"), "at": d.get("at"), "by": d.get("by")}
+        except (OSError, TypeError, ValueError):
+            pass
+        return {"pos": None, "dir": None, "at": None, "by": None}
+
+    def _save_learned(self):
+        p = self._learn_path()
+        if not p:
+            return
+        try:
+            with open(p + ".tmp", "w") as f:
+                json.dump(self.learned, f)
+            os.replace(p + ".tmp", p)
+        except OSError:
+            pass
+
+    def _hub_dir(self, now):
+        """Richtung aus einem Hub-Impuls über KNX (GateModel, letzte 5 s) – Auf über KNX fährt immer auf."""
+        try:
+            model, _ = self.model_fn(self.gate_key())
+            s = model.s if model is not None else None
+        except Exception:
+            s = None
+        if s and s.get("seen") and now - s["seen"] <= 5 and s.get("dir") in (1, -1) \
+                and not str(s.get("by") or "").startswith("Tor-Pico"):
+            return s["dir"]
+        return None
+
+    def _learn(self, d, now):
+        """Motor-Flanken → gelernte Stellung; ergänzt d (position/motion), solange der Pico keine Endlagen hat."""
+        running = d["motion"] in ("opening", "closing", "running")
+        L = self.learned
+        if running and self._run_since is None:            # Motor startet
+            self._run_since = now
+            if d["motion"] in ("opening", "closing"):
+                self._run_dir = 1 if d["motion"] == "opening" else -1
+            elif self._pending and now - self._pending[1] <= 5:
+                self._run_dir = self._pending[0]
+            elif self._hub_dir(now) is not None:
+                self._run_dir = self._hub_dir(now)
+            elif L["pos"] == "open":                        # Start aus dem Stand: andersherum als zuletzt
+                self._run_dir = -1
+            elif L["pos"] == "closed":
+                self._run_dir = 1
+            elif L["dir"] in (1, -1):
+                self._run_dir = -L["dir"]
+            else:
+                self._run_dir = None
+            self._pending = None
+            self._event("run", "Motor läuft: " + {1: "öffnet", -1: "schließt"}.get(self._run_dir, "Richtung unbekannt"))
+        elif not running and self._run_since is not None:  # Motor steht wieder
+            stopped = self._stop_at is not None and self._stop_at >= self._run_since - 0.5
+            if stopped:
+                pos = "between"
+            elif self._run_dir == 1:
+                pos = "open"
+            elif self._run_dir == -1:
+                pos = "closed"
+            else:
+                pos = None
+            self.learned = {"pos": pos, "dir": self._run_dir, "at": now, "by": "stopp" if stopped else "endlage"}
+            self._save_learned()
+            self._event("learn", {"open": "Gelernt: offen", "closed": "Gelernt: zu",
+                                  "between": "Gelernt: Zwischenstellung (gestoppt)"}.get(pos, "Stellung unbekannt"))
+            print(f"[TOR-PICO] {self.gate_name()}: Motor aus nach {now - self._run_since:.0f} s → {pos or 'unbekannt'}", flush=True)
+            self._run_since, self._run_dir = None, None
+        d = dict(d)
+        if d["position"] == "unknown":                     # Pico hat keine Endlagen → gelernte Stellung zeigen
+            if running:
+                d["position"] = "between"
+            elif self.learned.get("pos") in ("open", "closed", "between"):
+                d["position"] = self.learned["pos"]
+            d["learned"] = True
+        if running and d["motion"] == "running" and self._run_dir in (1, -1):
+            d["motion"] = "opening" if self._run_dir == 1 else "closing"
+        return d
+
+    def travel(self, st=None):
+        st = st if st is not None else (self.status or {})
+        try:
+            return max(5.0, float(st.get("travel_s") or self.cfg().get("travel") or 40))
+        except (TypeError, ValueError):
+            return 40.0
+
+    def _update_live(self, d, st, now):
+        """Stellung 0…1 fürs Tor-Bild: Endlage exakt, in der Fahrt aus Fahrzeit hochgerechnet, gestoppt = bleibt."""
+        dt = 0.0 if self._live_at is None else max(0.0, min(5.0, now - self._live_at))
+        self._live_at = now
+        if d["position"] == "open" and d["motion"] == "stopped":
+            self.live_pos = 1.0
+        elif d["position"] == "closed" and d["motion"] == "stopped":
+            self.live_pos = 0.0
+        elif d["motion"] in ("opening", "closing"):
+            sign = 1 if d["motion"] == "opening" else -1
+            base = self.live_pos if self.live_pos is not None else (0.0 if sign > 0 else 1.0)
+            self.live_pos = max(0.03, min(0.97, base + sign * dt / self.travel(st)))
+
+    # ---- Fußgänger im Pico (Firmware ≥ 2.5.0, nur Tor Süd): Hub leitet nur weiter
+    def pedestrian_ready(self):
+        c = self.cfg()
+        return bool(self.active() and c.get("pedestrian_pico") and self.online()
+                    and isinstance((self.status or {}).get("pedestrian"), dict))
+
+    def pedestrian_state(self):
+        p = (self.status or {}).get("pedestrian")
+        return p if isinstance(p, dict) else None
+
+    def pedestrian(self, gap_s, who=""):
+        c = self.cfg()
+        if not self.pedestrian_ready():
+            raise RuntimeError("Fußgänger über den Tor-Pico geht gerade nicht")
+        code, body = self.post(c["url"], f"pedestrian?gap_ms={int(round(gap_s * 1000))}", CMD_TIMEOUT, c.get("token"))
+        body = body if isinstance(body, dict) else {}
+        if code not in (200, 202) or body.get("ok") is False:
+            msg = body.get("error") or f"HTTP {code}"
+            self._event("cmd", f"Fußgänger ({who}): {msg}")
+            raise RuntimeError(f"{self.gate_name()}: Fußgänger abgelehnt ({msg})")
+        self._event("cmd", f"Fußgänger ({who})")
+        print(f"[TOR-PICO] {self.gate_name()}: Fußgänger von {who} → {body}", flush=True)
+        return body
+
+    def abort(self, who=""):
+        """Laufenden Pico-Ablauf abbrechen: /command/stop (Impuls gibt der Pico nur, wenn der Motor läuft)."""
+        c = self.cfg()
+        try:
+            code, body = self.post(c["url"], "stop", CMD_TIMEOUT, c.get("token"))
+            self._stop_at = self.clock()
+            self._event("cmd", f"Abbruch ({who})")
+            return code == 200
+        except Exception as e:
+            print(f"[TOR-PICO] Abbruch: {e}", flush=True)
+            return False
+
+    def gate_key(self):
+        return self.key or self.cfg().get("gate") or "sued"
+
+    def gate_name(self):
+        n = None
+        if self.name_fn:
+            try:
+                n = self.name_fn(self.gate_key())
+            except Exception:
+                n = None
+        return n or {"sued": "Tor Süd", "nord": "Tor Nord"}.get(self.gate_key(), "Tor")
+
+    def is_source(self):
+        """Hängt an diesem Pico die Lichtschranke (für beide Tore)? Aus der letzten Antwort, sonst Tor Süd."""
+        role = ((self.status or {}).get("photocell_detail") or {}).get("role")
+        if role in ("source", "peer"):
+            return role == "source"
+        return self.gate_key() == "sued"
+
+    def _alert(self, kind, title, body, now):
+        self._alerted[kind] = now
+        print(f"[TOR-PICO] Mitteilung: {title} – {body}", flush=True)
+        if self.alert_fn:
+            try:
+                self.alert_fn(title, body)
+            except Exception as e:
+                print(f"[TOR-PICO] Mitteilung: {e}", flush=True)
+
+    def _check_alerts(self, now=None):
+        """Ausfall-Mitteilungen: Pico antwortet nicht / Partner meldet keine Lichtschranke. Einmal, dann Erinnerung."""
+        c = self.cfg()
+        if not self.active() or not c.get("push_offline", True):
+            return
+        now = self.clock() if now is None else now
+        after = float(c.get("offline_push_s") or 60)
+        rep = float(c.get("offline_repeat_h") or 0) * 3600
+        name = self.gate_name()
+        ip = _base(c.get("url")).replace("http://", "")
+        conds = {"offline": self._down_since, "source": self._src_bad_since}
+        for kind, since in conds.items():
+            last = self._alerted.get(kind)
+            if since is not None and now - since >= after:
+                if last is None or (rep and now - last >= rep):
+                    mins = max(1, int(round((now - since) / 60)))
+                    dur = f"{mins} Min." if mins < 120 else f"{mins // 60} Std."
+                    if kind == "offline":
+                        title = f"{name}: Tor-Pico offline"
+                        body = f"Der Pico am {name} ({ip}) antwortet seit {dur} nicht."
+                        if self.is_source():
+                            body += " Er überwacht die Lichtschranke für BEIDE Tore – bis er wieder läuft, stoppt kein Tor bei Unterbrechung. Tore nur auf Sicht bedienen."
+                    else:
+                        title = f"{name}: keine Lichtschranke"
+                        body = (f"{name} bekommt seit {dur} keine Lichtschranken-Meldung vom anderen Tor-Pico "
+                                "(Tor Süd ausgefallen?). Tor nur auf Sicht bedienen.")
+                    if last is not None:
+                        title += " (Erinnerung)"
+                    self._alert(kind, title, body, now)
+            elif since is None and last is not None:
+                del self._alerted[kind]
+                self._alert(kind + "_ok", f"{name}: wieder da" if kind == "offline" else f"{name}: Lichtschranke wieder da",
+                            "Tor-Pico antwortet wieder." if kind == "offline" else "Die Lichtschranken-Meldung kommt wieder an.", now)
+                self._alerted.pop(kind + "_ok", None)
+
+    # ---- Befehle (Michael 5.12.: Auf / Zu / Stopp aus der App über den Pico)
+    def command(self, cmd, who=""):
+        """cmd auf|zu|stopp (oder open|close|stop) → {"ok", "sent", "text"}. ValueError = unbekannter Befehl,
+        RuntimeError = geht gerade nicht (Text für die App)."""
+        c = self.cfg()
+        pc = CMDS.get((cmd or "").lower())
+        if pc is None:
+            raise ValueError("Befehl muss auf, zu oder stopp sein")
+        if not self.active():
+            raise RuntimeError("Tor-Pico ist am Hub nicht eingerichtet")
+        if not c.get("commands", True):
+            raise RuntimeError("Befehle über den Tor-Pico sind am Hub ausgeschaltet")
+        name = self.gate_name()
+        if not self.online():
+            raise RuntimeError(f"Tor-Pico {name} ist nicht erreichbar")
+        if pc == "stop":
+            # Stopp ist am Tor ein Start-Impuls – im Stand würde er das Tor starten. Nur senden, wenn der Pico gerade
+            # „Motor läuft“ meldet (der Pico prüft das vor dem Impuls noch einmal selbst).
+            st = self.status or {}
+            try:                                      # frisch lesen – der letzte Abruf kann 1 s alt sein
+                fresh = self.fetch(c["url"], float(c.get("timeout") or 2.0))
+                if isinstance(fresh, dict):
+                    st = fresh
+            except Exception:
+                pass
+            running = st.get("motor_running")
+            if running is None:
+                running = (self.derived or {}).get("motion") in ("opening", "closing", "running")
+            if not running:
+                self._event("cmd", f"Stopp ({who}): Tor steht – nichts gesendet")
+                return {"ok": True, "sent": False, "text": f"{name} steht – Stopp nicht nötig"}
+        try:
+            code, body = self.post(c["url"], pc, CMD_TIMEOUT, c.get("token"))
+        except Exception as e:
+            self._event("cmd", f"{CMD_TEXT[pc]} ({who}): Fehler {str(e)[:80]}")
+            raise RuntimeError(f"Tor-Pico {name} nicht erreichbar: {str(e)[:80]}")
+        body = body if isinstance(body, dict) else {}
+        self.last_cmd = {"at": self.clock(), "cmd": pc, "by": who, "code": code}
+        if code == 409:
+            msg = body.get("error") or "abgelehnt"
+            self._event("cmd", f"{CMD_TEXT[pc]} ({who}): {msg}")
+            raise RuntimeError(f"{name}: {msg} – {CMD_TEXT[pc]} nicht ausgeführt")
+        if code != 200 or body.get("ok") is False:
+            msg = body.get("error") or body.get("info") or f"HTTP {code}"
+            self._event("cmd", f"{CMD_TEXT[pc]} ({who}): {msg}")
+            raise RuntimeError(f"{name}: {CMD_TEXT[pc]} fehlgeschlagen ({msg})")
+        sent = body.get("sent", True) is not False
+        if sent and pc in ("open", "close"):
+            self._pending = (1 if pc == "open" else -1, self.clock())
+            if self._run_since is not None:                # fährt schon: neue Richtung gilt ab jetzt
+                self._run_dir = self._pending[0]
+        elif sent and pc == "stop":
+            self._stop_at = self.clock()
+        self._event("cmd", f"{CMD_TEXT[pc]} ({who}){'' if sent else ' – Motor lief nicht, nichts gesendet'}")
+        print(f"[TOR-PICO] {name}: {CMD_TEXT[pc]} von {who} → {body}", flush=True)
+        if sent and pc in ("open", "close"):
+            model = self._model_for_cmd()
+            if model is not None:
+                try:
+                    model.sync(None, 1 if pc == "open" else -1, f"Tor-Pico {CMD_TEXT[pc]}")
+                except Exception as e:
+                    print(f"[TOR-PICO] Torstellung: {e}", flush=True)
+        if sent:
+            text = f"{name}: {CMD_TEXT[pc]} gesendet"
+        else:
+            text = f"{name} stand schon – Stopp nicht nötig"
+        return {"ok": True, "sent": sent, "text": text}
+
+    def _model_for_cmd(self):
+        try:
+            model, _ = self.model_fn(self.gate_key())
+            return model
+        except Exception:
+            return None
 
     def _event(self, kind, text):
         self.events.append({"at": self.clock(), "kind": kind, "text": text})
@@ -244,7 +620,11 @@ class GatePico:
             on = self.online()
             d = self.derived or {"position": "unknown", "motion": "unknown", "photocell": None}
             st = self.status or {}
-            out = {"enabled": True, "online": on, "gate": c.get("gate"), "gateName": gate_name, "devices": devices or [],
+            out = {"enabled": True, "online": on, "gate": self.gate_key(), "gateName": gate_name or self.gate_name(),
+                   "devices": devices or [], "commands": bool(c.get("commands", True)), "source": self.is_source(),
+                   "offlineSince": self._down_since if not on else None,
+                   "sourceOk": (self.status or {}).get("photocell_source_ok") if on else None,
+                   "lastStop": self.last_stop,
                    "url": c.get("url"), "error": self.error, "lastOk": self.last_ok, "lastChange": self.last_change,
                    "now": self.clock(), "events": list(self.events[-10:]), "estimate": estimate,
                    "pushPhotocell": bool(c.get("push_photocell")), "useForGate": bool(c.get("use_for_gate"))}
@@ -253,6 +633,11 @@ class GatePico:
                             "text": text_of(d), "version": st.get("version"), "raw": st.get("raw"),
                             "fullyOpen": st.get("fully_open"), "fullyClosed": st.get("fully_closed"),
                             "motor": st.get("motor"), "picoPosition": st.get("position"),
+                            "motorRunning": st.get("motor_running"), "photocellState": st.get("photocell"),
+                            "learned": bool(d.get("learned")), "learnedAt": self.learned.get("at"),
+                            "livePos": None if self.live_pos is None else round(self.live_pos, 3),
+                            "travel": self.travel(), "pedestrianPico": self.pedestrian_ready(),
+                            "pedestrian": self.pedestrian_state(),
                             "pedestrianBusy": st.get("pedestrian_busy"), "lastCmd": st.get("last_cmd")})
             else:
                 out.update({"position": "unknown", "motion": "unknown", "photocell": None, "text": "Tor-Pico offline",

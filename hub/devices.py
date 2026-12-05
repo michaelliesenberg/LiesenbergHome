@@ -52,15 +52,43 @@ def restrictions():
     return set(r.get("add", [])), set(r.get("remove", []))
 
 
+# Michael 5.12.: in der App heißen die Tore nur noch nach Himmelsrichtung (seit 20.11.: Süd = außen, Nord = innen –
+# gate_smart.SIDES). Nur die Anzeige ändert sich, die LUXOR-Namen im .lxp bleiben. config.json „device_renames“:
+# [[alt, neu], …] ersetzt die Vorgabe ([] = nichts umbenennen).
+DEFAULT_RENAMES = [["Tor außen", "Tor Süd"], ["Tor Außen", "Tor Süd"], ["Tor aussen", "Tor Süd"],
+                   ["Tor innen", "Tor Nord"], ["Tor Innen", "Tor Nord"]]
+
+
+def _renames():
+    try:
+        import hub_config
+        r = hub_config.get("device_renames")
+    except Exception:
+        r = None
+    return DEFAULT_RENAMES if r is None else [x for x in r if isinstance(x, (list, tuple)) and len(x) == 2]
+
+
+def display_name(name, renames=None):
+    """Anzeigename: „Tor außen öffnen“ → „Tor Süd öffnen“."""
+    if not isinstance(name, str):
+        return name
+    for old, new in (renames if renames is not None else _renames()):
+        if old and old in name:
+            name = name.replace(old, new)
+    return name
+
+
 def apply_overrides(structure):
-    """Eigene Raumnamen und vom Besitzer gesetzte „nur Vollzugriff"-Markierungen anwenden."""
+    """Eigene Raumnamen, Tor-Namen (Süd/Nord) und vom Besitzer gesetzte „nur Vollzugriff"-Markierungen anwenden."""
     s = copy.deepcopy(structure)
     names = room_names()
     add, rem = restrictions()
+    ren = _renames()
     for fl in s["floors"]:
         for r in fl["rooms"]:
             r["name"] = names.get(r["name"], r["name"])
             for d in r["devices"]:
+                d["name"] = display_name(d.get("name"), ren)
                 if d["id"] in add:
                     d["restricted"] = True
                 if d["id"] in rem:

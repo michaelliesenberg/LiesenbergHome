@@ -1343,15 +1343,85 @@ def _pico_gate(key):
     return (smart_gates.model(g), g["name"]) if g else (None, None)
 
 
-gate_pico = _gate_pico.GatePico(
-    lambda: hub_config.get("gate_pico") or {}, _pico_gate,
-    lambda title, body: push.send("weekly", title, body, aps_extra={"interruption-level": "time-sensitive"}))
-gate_pico.loop()
+def _pico_cfg(key):
+    """Einstellung des Tor-Picos für Tor key: „gate_picos“[key] (ab 2.66.0), sonst das alte „gate_pico“, wenn es zu
+    diesem Tor gehört."""
+    per = (hub_config.get("gate_picos") or {}).get(key)
+    if per is not None:
+        return {**per, "gate": key}
+    leg = hub_config.get("gate_pico") or {}
+    if (leg.get("gate") or "sued") == key:
+        return {**leg, "gate": key}
+    return {}
 
 
-def _gate_pico_info():
-    key = gate_pico.cfg().get("gate") or "sued"
-    g = smart_gates.gates().get(key) if gate_pico.active() else None
+def _gate_people():
+    """Personen mit Tor-Recht (Besitzer, Vollzugriff, „Tor bedienen“) – bekommen die Tor-Pico-Ausfallmeldung."""
+    try:
+        return [q["id"] for q in people.list_people() if perms(q)["restricted"]]
+    except Exception as e:
+        print(f"[TOR-PICO] Personen: {e}", flush=True)
+        return None
+
+
+def _gate_alert(title, body):
+    # Michael 5.12.: fällt Tor Süd aus (Lichtschranke für beide Tore), muss die App auf jeden Fall Bescheid geben.
+    push.send("gate", title, body, person_ids=_gate_people(), aps_extra={"interruption-level": "time-sensitive"})
+
+
+def _gate_name(key):
+    g = smart_gates.gates().get(key)
+    return g["name"] if g else None
+
+
+gate_picos = {k: _gate_pico.GatePico(
+    (lambda k=k: _pico_cfg(k)), _pico_gate,
+    lambda title, body: push.send("weekly", title, body, aps_extra={"interruption-level": "time-sensitive"}),
+    alert_fn=_gate_alert, key=k, name_fn=_gate_name, state_dir=hub_config.DATA_DIR) for k in ("sued", "nord")}
+gate_pico = gate_picos[(hub_config.get("gate_pico") or {}).get("gate") or "sued"]   # alte Schnittstelle (eine Seite)
+for _gp in gate_picos.values():
+    _gp.loop()
+
+
+def _pico_autopeer():
+    """Nord noch nicht eingestellt? Süd meldet in /status die Partner-Adresse (Firmware 2.4.0) → übernehmen."""
+    while True:
+        try:
+            if not gate_picos["nord"].cfg().get("url"):
+                for k, gp in gate_picos.items():
+                    det = ((gp.status or {}).get("photocell_detail") or {})
+                    ip = (det.get("peer") or {}).get("ip")
+                    if gp.online() and det.get("role") == "source" and ip:
+                        other = "nord" if k == "sued" else "sued"
+                        if not gate_picos[other].cfg().get("url"):
+                            hub_config.update({"gate_picos": {other: {"enabled": True, "url": f"http://{ip}"}}})
+                            print(f"[TOR-PICO] Partner-Pico für {other} übernommen: {ip}", flush=True)
+        except Exception as e:
+            print(f"[TOR-PICO] Partner: {e}", flush=True)
+        time.sleep(60)
+
+
+threading.Thread(target=_pico_autopeer, daemon=True, name="gate-pico-peer").start()
+
+
+def _pedestrian_pico():
+    """Fährt ein Tor-Pico den Fußgänger-Ablauf selbst (Firmware ≥ 2.5.0, Einstellung „pedestrian_pico“)? Nur für das Tor,
+    dessen „öffnen“-Ausgang der Fußgänger-Ablauf benutzt (Tor Süd). Sonst None → Hub taktet wie bisher über KNX."""
+    open_id = pedestrian.load()["devices"].get("open")
+    for k, gp in gate_picos.items():
+        g = smart_gates.gates().get(k)
+        if g and g.get("open") == open_id and gp.pedestrian_ready():
+            return gp
+    return None
+
+
+pedestrian.pico_fn = _pedestrian_pico
+
+
+def _gate_pico_info(gp=None):
+    gp = gp or gate_pico
+    key = gp.gate_key()
+    g = smart_gates.gates().get(key) if gp.active() else None
     est, devs = None, []
     if g:
         e = smart_gates.model(g).estimate()
@@ -1359,7 +1429,7 @@ def _gate_pico_info():
         devs = [g["open"], g["step"], f"{_gate_smart.PREFIX}{key}:zu"]
         if pedestrian.load()["devices"].get("open") == g["open"]:
             devs.append(PED_ID)
-    return gate_pico.info(est, g["name"] if g else None, devs)
+    return gp.info(est, g["name"] if g else None, devs)
 
 
 @app.get("/api/gate/pico")
@@ -1367,6 +1437,29 @@ def gate_pico_get(p=Depends(person)):
     """Tor-Pico: echte Torstellung (Endlagen, Motor, Lichtschranke) – {"enabled": false} ohne Tor-Pico."""
     _need_gate(p)
     return _gate_pico_info()
+
+
+@app.get("/api/gate/picos")
+def gate_picos_get(p=Depends(person)):
+    """Beide Tor-Picos (ab 2.66.0): Liste der eingerichteten, Süd zuerst. Startseite: Auf / Zu / Stopp."""
+    _need_gate(p)
+    return {"picos": [_gate_pico_info(gp) for gp in gate_picos.values() if gp.active()]}
+
+
+@app.post("/api/gate/pico/{gate}/{cmd}")
+def gate_pico_command(gate: str, cmd: str, p=Depends(person)):
+    """Befehl an den Tor-Pico: auf | zu | stopp. Stopp nur, wenn der Motor läuft (sonst passiert nichts)."""
+    _need_gate(p)
+    gp = gate_picos.get(gate)
+    if gp is None:
+        raise HTTPException(status_code=404, detail="Unbekanntes Tor")
+    try:
+        r = gp.command(cmd, p["name"])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {**r, "pico": _gate_pico_info(gp)}
 
 
 @app.get("/api/wind-gate")
@@ -1394,9 +1487,9 @@ def gate_ped_get(p=Depends(person)):
     if not cfg["devices"]:                       # Vorschlag aus den Namen (Michael: „öffnen“ + Start/Stop/Auf-Taster)
         for g in gates:
             n = g["name"].lower()
-            if "außen" in n and "öffnen" in n:
+            if ("außen" in n or "süd" in n) and "öffnen" in n:
                 cfg["devices"]["open"] = g["id"]
-            elif "außen" in n and "schließen" in n:
+            elif ("außen" in n or "süd" in n) and "schließen" in n:
                 cfg["devices"]["step"] = g["id"]
     return {**cfg, "gates": gates, "problem": pedestrian.problem(cfg), "state": pedestrian.state,
             "position": pedestrian.model.estimate()}
@@ -1415,8 +1508,11 @@ def gate_ped_state(p=Depends(person)):
     """Nur der Laufzustand (für die Animation in der App, wird während des Ablaufs oft abgefragt)."""
     _need_gate(p)
     out = {**pedestrian.state, "now": time.time(), "position": pedestrian.model.estimate()}
-    if gate_pico.active():
-        out["pico"] = _gate_pico_info()
+    open_id = pedestrian.load()["devices"].get("open")
+    gp = next((x for k, x in gate_picos.items() if x.active() and (smart_gates.gates().get(k) or {}).get("open") == open_id),
+              gate_pico if gate_pico.active() else None)
+    if gp is not None:
+        out["pico"] = _gate_pico_info(gp)
     return out
 
 
@@ -3062,7 +3158,7 @@ def attention_list(p=Depends(person)):
 
 setup_web.attach(app, ctx={"luxor": luxor, "home": home, "daikin": daikin, "homeconnect": homeconnect, "push": push,
                            "vacuum": roborock, "kobold": kobold, "mower": mower, "miele": miele, "lg": lg, "updater": lambda: updater,
-                           "nightheat": nightheat, "doorbird": doorbird, "faces": faces, "gate_pico": gate_pico, "chime": chime, "music": music, "judo": judo,
+                           "nightheat": nightheat, "doorbird": doorbird, "faces": faces, "gate_pico": gate_pico, "gate_picos": gate_picos, "chime": chime, "music": music, "judo": judo,
                            "invite_link": invite_link, "local_url": local_url, "version": VERSION,
                            "reset_backend": lambda: _backend.update(key=None)})
 

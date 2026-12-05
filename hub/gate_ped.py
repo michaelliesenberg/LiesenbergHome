@@ -307,6 +307,7 @@ class Pedestrian:
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self.state = {"running": False, "step": None, "last": None}
+        self.pico_fn = None                   # → GatePico, der den Ablauf selbst fährt (Firmware ≥ 2.5.0), oder None
 
     def load(self):
         try:
@@ -368,6 +369,13 @@ class Pedestrian:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("Fußgänger-Ablauf läuft schon")
         self._cancel.clear()
+        gp = None
+        try:
+            gp = self.pico_fn() if self.pico_fn else None
+        except Exception as e:
+            print(f"[TOR] Fußgänger über Pico: {e}", flush=True)
+        if gp is not None:
+            return self._start_pico(gp, cfg, who)
         why = "eingestellte Abfolge"
         if cfg["smart"]:
             est = self.model.estimate()
@@ -384,6 +392,67 @@ class Pedestrian:
 
     def cancel(self):
         self._cancel.set()
+
+    # ---- Michael 5.12.: Tor Süd fährt den Ablauf selbst im Tor-Pico (kennt Motor und Stellung) – Hub leitet weiter
+    def _start_pico(self, gp, cfg, who):
+        gap = gap_seconds(cfg["steps"]) or 3.5
+        prev = (gp.pedestrian_state() or {}).get("started")      # Ende eines früheren Laufs nicht als dieses werten
+        try:
+            gp.pedestrian(gap, who)
+        except Exception as e:
+            self._lock.release()
+            raise RuntimeError(str(e))
+        travel = gp.travel()
+        closed = gp.live_pos is not None and gp.live_pos <= 0.01
+        total = round(gap + (2 if closed else travel + 4), 1)
+        now = time.time()
+        self.state = {"running": True, "mode": "pico", "run": int(now * 1000), "step": 0, "stepStarted": now, "by": who,
+                      "started": now, "total": total, "steps": [], "why": "Tor-Pico fährt den Ablauf",
+                      "picoStep": None, "last": self.state.get("last")}
+        threading.Thread(target=self._run_pico, args=(gp, who, gap, travel, prev), daemon=True).start()
+        return {"started": True, "seconds": total, "why": "Tor-Pico"}
+
+    def _run_pico(self, gp, who, gap, travel, prev=None):
+        result, seen_running = "ok", False
+        t0 = time.time()
+        try:
+            while True:
+                if self._cancel.is_set():
+                    gp.abort(who or "App")
+                    result = "abgebrochen"
+                    break
+                ped = gp.pedestrian_state() or {}
+                st = ped.get("state")
+                self.state["picoStep"] = ped.get("step")
+                if st == "running":
+                    seen_running = True
+                elif seen_running or (st in ("done", "aborted", "error") and ped.get("started") != prev
+                                      and (ped.get("started") or 0) >= t0 - 5):
+                    result = {"done": "ok", "aborted": "abgebrochen"}.get(st, f"Fehler: {ped.get('result') or st}")
+                    break
+                if not gp.online():
+                    result = "Fehler: Tor-Pico nicht erreichbar"
+                    break
+                if time.time() - t0 > 2 * travel + gap + 30:
+                    result = "Fehler: Tor-Pico meldet kein Ende"
+                    break
+                self.sleep_fn(0.25)
+        finally:
+            self.state.update({"running": False, "step": None, "picoStep": None,
+                               "last": {"at": time.time(), "result": result, "by": who, "run": self.state.get("run")}})
+            print(f"[TOR] Fußgänger über Tor-Pico ({who}): {result}", flush=True)
+            if result == "ok":
+                try:                                  # Schätzung: Spalt offen, steht
+                    self.model.sync(min(0.5, gap / max(1.0, travel)), 0, "Tor-Pico Fußgänger")
+                except Exception:
+                    pass
+            if result != "ok" and self.notify_fn:
+                try:
+                    self.notify_fn("Tor: Fußgänger-Ablauf " + ("abgebrochen" if result == "abgebrochen" else "fehlgeschlagen"),
+                                   result + " – bitte am Tor nachsehen.")
+                except Exception:
+                    pass
+            self._lock.release()
 
     # ---- Auslöser: Einschalten eines Geräts (Taster „Garage T4“ / Szene schaltet „Pedestrien“ an)
     def watch(self, read_fn, interval=0.5):

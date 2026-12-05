@@ -665,30 +665,38 @@ def attach(app, ctx):
         return f'<div class=card><h2>Wasser (JUDO-Enthärtung)</h2>{steps}{form}{st}</div>'
 
     def _gate_pico_card(c, csrf):
-        gp = CTX.get("gate_pico")
-        if gp is None:
+        gps = CTX.get("gate_picos") or ({"sued": CTX["gate_pico"]} if CTX.get("gate_pico") is not None else None)
+        if not gps:
             return ""
-        d = c.get("gate_pico") or {}
-        cur = d.get("gate") or "sued"
-        opts = "".join(f'<option value="{k}" {"selected" if cur == k else ""}>{n}</option>'
-                       for k, n in (("sued", "Tor Süd"), ("nord", "Tor Nord")))
         chk = lambda name, on, label: (f'<label style="display:flex;gap:8px;align-items:center;color:var(--text)">'
                                        f'<input style="width:auto" type=checkbox name={name} value=1 {"checked" if on else ""}>{E(label)}</label>')
-        form = _form("/setup/gate_pico/save",
-                     _field("url", "Adresse des Tor-Picos", d.get("url"), placeholder="z. B. http://192.168.178.54",
-                            help_="Leer = aus. Der Hub liest nur GET /status (Endlagen, Motor, Lichtschranke) – "
-                                  "Befehle gehen weiter über die Hausanlage.")
-                     + f'<label>Welches Tor</label><select name=gate>{opts}</select>'
-                     + chk("enabled", d.get("enabled"), "Abfragen (Test – Anzeige in der App)")
-                     + chk("use_for_gate", d.get("use_for_gate"), "Für die Torstellung verwenden (Fußgänger, Tor zu, Windalarm)")
-                     + chk("push_photocell", d.get("push_photocell"), "Mitteilung, wenn die Lichtschranke beim Zufahren unterbricht"),
-                     csrf, "Speichern")
-        st = ""
-        if gp.active():
-            i = gp.info()
-            st = (f'<p class=ok>✓ online: {E(i.get("text") or "")}, Firmware {E(i.get("version") or "?")}</p>' if i.get("online")
-                  else f'<p class=bad>offline: {E(i.get("error") or "verbindet …")}</p>')
-        return f'<div class=card><h2>Tor-Rückmeldung (Tor-Pico)</h2>{form}{st}</div>'
+        parts = []
+        for key, title in (("sued", "Tor Süd"), ("nord", "Tor Nord")):
+            gp = gps.get(key)
+            if gp is None:
+                continue
+            d = gp.cfg()
+            form = _form("/setup/gate_pico/save",
+                         f'<input type=hidden name=gate value={key}>'
+                         + _field("url", f"Adresse Tor-Pico {title}", d.get("url"),
+                                  placeholder="z. B. http://192.168.178.54" if key == "sued" else "z. B. http://192.168.178.126",
+                                  help_="Leer = aus. Der Hub liest GET /status (Motor, Lichtschranke, Endlagen) und schickt "
+                                        "Auf / Zu / Stopp aus der App an den Pico.")
+                         + chk("enabled", d.get("enabled"), "Abfragen und in der App zeigen")
+                         + chk("commands", d.get("commands", True), "Auf / Zu / Stopp aus der App erlauben")
+                         + chk("push_offline", d.get("push_offline", True), "Mitteilung, wenn der Pico ausfällt (nach 1 Minute)")
+                         + chk("use_for_gate", d.get("use_for_gate"), "Für die Torstellung verwenden (Fußgänger, Tor zu, Windalarm)")
+                         + chk("pedestrian_pico", d.get("pedestrian_pico"), "Fußgänger-Ablauf im Pico fahren (ab Pico-Firmware 2.5.0)")
+                         + chk("push_photocell", d.get("push_photocell"), "Mitteilung, wenn die Lichtschranke beim Zufahren unterbricht"),
+                         csrf, "Speichern")
+            st = ""
+            if gp.active():
+                i = gp.info()
+                st = (f'<p class=ok>✓ online: {E(i.get("text") or "")}, Firmware {E(i.get("version") or "?")}</p>' if i.get("online")
+                      else f'<p class=bad>offline: {E(i.get("error") or "verbindet …")}</p>')
+            parts.append(f'<h3>{title}</h3>{form}{st}')
+        return ('<div class=card><h2>Tor-Picos</h2><p class=muted>Tor Süd liest die Lichtschranke für beide Tore. '
+                'Fällt ein Pico aus, bekommen alle mit Tor-Recht eine Mitteilung.</p>' + "".join(parts) + '</div>')
 
     def _wind_gate_card(c, csrf):
         d = {"enabled": True, "gates": ["sued"], "source": "speed", "kmh": 40, "seconds": 60, "clear_min": 10,
@@ -734,10 +742,14 @@ def attach(app, ctx):
         if url and not url.startswith(("http://", "https://")):
             url = "http://" + url
         gate = f.get("gate") if f.get("gate") in ("sued", "nord") else "sued"
-        hub_config.update({"gate_pico": {"url": url, "gate": gate, "enabled": bool(f.get("enabled")) and bool(url),
-                                         "use_for_gate": bool(f.get("use_for_gate")),
-                                         "push_photocell": bool(f.get("push_photocell"))}})
-        return _done(request.state.tok, "haus", True, "Tor-Pico gespeichert." if url else "Tor-Pico ausgeschaltet.")
+        hub_config.update({"gate_picos": {gate: {"url": url, "enabled": bool(f.get("enabled")) and bool(url),
+                                                 "commands": bool(f.get("commands")),
+                                                 "push_offline": bool(f.get("push_offline")),
+                                                 "use_for_gate": bool(f.get("use_for_gate")),
+                                                 "pedestrian_pico": bool(f.get("pedestrian_pico")),
+                                                 "push_photocell": bool(f.get("push_photocell"))}}})
+        name = "Tor Süd" if gate == "sued" else "Tor Nord"
+        return _done(request.state.tok, "haus", True, f"Tor-Pico {name} gespeichert." if url else f"Tor-Pico {name} ausgeschaltet.")
 
     @app.post("/setup/judo/save")
     async def judo_save(request: Request):

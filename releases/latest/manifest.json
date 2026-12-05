@@ -1,8 +1,8 @@
 {
  "name": "liesenberg-home-hub",
- "version": "2.65.0",
- "file": "hub-2.65.0.tar.gz",
- "sha256": "cbaad6d2098f8e9b6bb9d1d20a2db7ad6ecc012cdaf4882ed46c60636d875e06",
+ "version": "2.66.0",
+ "file": "hub-2.66.0.tar.gz",
+ "sha256": "07712f6fb6d4ca92fedc25db386054b3faafa2d20daf04855c7d11f3b40f013a",
  "files": [
   "VERSION",
   "appliance_learn.py",
@@ -60,6 +60,6 @@
   "vacuums.py",
   "wind_gate.py"
  ],
- "notes": "",
- "created": 1796372568
+ "notes": "Zwei Tor-Picos (S\u00fcd+Nord), Tor-Pico R\u00fcckmeldung",
+ "created": 1796477120
 }

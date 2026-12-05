@@ -95,6 +95,11 @@ class Scenes:
         out = []
         for s in self.scenes:
             s = dict(s)
+            try:                                       # „Tor außen auf“ → „Tor Süd auf“ (nur Anzeige, devices.display_name)
+                from devices import display_name
+                s["name"] = display_name(s.get("name"))
+            except Exception:
+                pass
             sch = s.get("schedule") or {}
             nxt = {}
             for phase in ("start", "stop"):
