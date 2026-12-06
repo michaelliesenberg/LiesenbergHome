@@ -684,6 +684,7 @@ def attach(app, ctx):
                                         "Auf / Zu / Stopp aus der App an den Pico.")
                          + chk("enabled", d.get("enabled"), "Abfragen und in der App zeigen")
                          + chk("commands", d.get("commands", True), "Auf / Zu / Stopp aus der App erlauben")
+                         + chk("start_only", d.get("start_only", True), "Nur „Start“-Taste in der App (wie Handsender: Auf/Stopp/Zu)")
                          + chk("push_offline", d.get("push_offline", True), "Mitteilung, wenn der Pico ausfällt (nach 1 Minute)")
                          + chk("use_for_gate", d.get("use_for_gate"), "Für die Torstellung verwenden (Fußgänger, Tor zu, Windalarm)")
                          + chk("pedestrian_pico", d.get("pedestrian_pico"), "Fußgänger-Ablauf im Pico fahren (ab Pico-Firmware 2.5.0)")
@@ -744,6 +745,7 @@ def attach(app, ctx):
         gate = f.get("gate") if f.get("gate") in ("sued", "nord") else "sued"
         hub_config.update({"gate_picos": {gate: {"url": url, "enabled": bool(f.get("enabled")) and bool(url),
                                                  "commands": bool(f.get("commands")),
+                                                 "start_only": bool(f.get("start_only")),
                                                  "push_offline": bool(f.get("push_offline")),
                                                  "use_for_gate": bool(f.get("use_for_gate")),
                                                  "pedestrian_pico": bool(f.get("pedestrian_pico")),

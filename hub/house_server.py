@@ -1448,7 +1448,7 @@ def gate_picos_get(p=Depends(person)):
 
 @app.post("/api/gate/pico/{gate}/{cmd}")
 def gate_pico_command(gate: str, cmd: str, p=Depends(person)):
-    """Befehl an den Tor-Pico: auf | zu | stopp. Stopp nur, wenn der Motor läuft (sonst passiert nichts)."""
+    """Befehl an den Tor-Pico: auf | zu | stopp | start (Start = Handsender-Impuls 单键). Stopp nur, wenn der Motor läuft (sonst passiert nichts)."""
     _need_gate(p)
     gp = gate_picos.get(gate)
     if gp is None:

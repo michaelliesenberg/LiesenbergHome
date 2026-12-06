@@ -41,10 +41,12 @@ import urllib.error
 import urllib.request
 
 DEFAULT = {"enabled": False, "url": "", "gate": "sued", "interval": 1.0, "timeout": 2.0, "push_photocell": False,
-           "use_for_gate": False, "pedestrian_pico": False, "travel": 40, "push_offline": True, "offline_push_s": 20, "offline_repeat_h": 6, "commands": True}
+           "use_for_gate": False, "pedestrian_pico": False, "travel": 40, "push_offline": True, "offline_push_s": 20, "offline_repeat_h": 6, "commands": True,
+           "start_only": True}   # 6.12.: Auf/Zu-Ausgänge (开/关) kommen am Tor nicht an → App zeigt nur „Start“ (wie Handsender)
 CMD_TIMEOUT = 4.0
-CMDS = {"auf": "open", "open": "open", "zu": "close", "close": "close", "stopp": "stop", "stop": "stop"}
-CMD_TEXT = {"open": "Auf", "close": "Zu", "stop": "Stopp"}
+CMDS = {"auf": "open", "open": "open", "zu": "close", "close": "close", "stopp": "stop", "stop": "stop",
+        "start": "one", "one": "one"}
+CMD_TEXT = {"open": "Auf", "close": "Zu", "stop": "Stopp", "one": "Start"}
 FRESH = 5.0              # so lange gilt die letzte Antwort als aktuell
 OFFLINE_AFTER = 3        # so viele Fehlversuche hintereinander → offline
 BACKOFF = (1, 2, 5, 10, 30)
@@ -524,7 +526,7 @@ class GatePico:
         c = self.cfg()
         pc = CMDS.get((cmd or "").lower())
         if pc is None:
-            raise ValueError("Befehl muss auf, zu oder stopp sein")
+            raise ValueError("Befehl muss auf, zu, stopp oder start sein")
         if not self.active():
             raise RuntimeError("Tor-Pico ist am Hub nicht eingerichtet")
         if not c.get("commands", True):
@@ -571,6 +573,8 @@ class GatePico:
                 self._run_dir = self._pending[0]
         elif sent and pc == "stop":
             self._stop_at = self.clock()
+        elif sent and pc == "one" and self._run_since is not None:
+            self._stop_at = self.clock()              # Start während der Fahrt = Stopp (Handsender-Logik)
         self._event("cmd", f"{CMD_TEXT[pc]} ({who}){'' if sent else ' – Motor lief nicht, nichts gesendet'}")
         print(f"[TOR-PICO] {name}: {CMD_TEXT[pc]} von {who} → {body}", flush=True)
         if sent and pc in ("open", "close"):
@@ -645,7 +649,8 @@ class GatePico:
             d = self.derived or {"position": "unknown", "motion": "unknown", "photocell": None}
             st = self.status or {}
             out = {"enabled": True, "online": on, "gate": self.gate_key(), "gateName": gate_name or self.gate_name(),
-                   "devices": devices or [], "commands": bool(c.get("commands", True)), "source": self.is_source(),
+                   "devices": devices or [], "commands": bool(c.get("commands", True)),
+                   "buttons": ["start"] if c.get("start_only", True) else ["auf", "zu", "stopp"], "source": self.is_source(),
                    "offlineSince": self._down_since if not on else None,
                    "sourceOk": (self.status or {}).get("photocell_source_ok") if on else None,
                    "lastStop": self.last_stop,
