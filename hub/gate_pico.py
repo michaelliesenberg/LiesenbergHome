@@ -25,7 +25,7 @@ Einstellung in config.json (Standard aus – andere Installationen haben keinen 
 Seit Hub 2.66.0 (Michael 5.12.): ZWEI Tor-Picos (Süd = Quelle der Lichtschranke für beide Tore, Nord = Partner) –
 config.json „gate_picos“: {"sued": {...}, "nord": {...}} (gleiche Felder wie oben; das alte „gate_pico“ gilt weiter für
 sein Tor). Neu je Pico:
-  * Mitteilung (Thema „gate“, zeitkritisch, an alle mit Tor-Recht), wenn der Pico „offline_push_s“ (60) Sekunden nicht
+  * Mitteilung (Thema „gate“, zeitkritisch, an alle mit Tor-Recht), wenn der Pico „offline_push_s“ (20, seit 2.66.1) Sekunden nicht
     antwortet – auch direkt nach dem Hub-Start – oder wenn Nord meldet, dass von Süd nichts mehr kommt
     (photocell_source_ok = false, Firmware 2.4.0). Erinnerung alle „offline_repeat_h“ (6) Stunden, „wieder da“ bei Rückkehr.
   * Befehle über den Hub: POST <url>/command/open|close|stop. Stopp nur, wenn der Pico „Motor läuft“ meldet (ein Stopp
@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 
 DEFAULT = {"enabled": False, "url": "", "gate": "sued", "interval": 1.0, "timeout": 2.0, "push_photocell": False,
-           "use_for_gate": False, "pedestrian_pico": False, "travel": 40, "push_offline": True, "offline_push_s": 60, "offline_repeat_h": 6, "commands": True}
+           "use_for_gate": False, "pedestrian_pico": False, "travel": 40, "push_offline": True, "offline_push_s": 20, "offline_repeat_h": 6, "commands": True}
 CMD_TIMEOUT = 4.0
 CMDS = {"auf": "open", "open": "open", "zu": "close", "close": "close", "stopp": "stop", "stop": "stop"}
 CMD_TEXT = {"open": "Auf", "close": "Zu", "stop": "Stopp"}
@@ -398,7 +398,10 @@ class GatePico:
     def travel(self, st=None):
         st = st if st is not None else (self.status or {})
         try:
-            return max(5.0, float(st.get("travel_s") or self.cfg().get("travel") or 40))
+            t = st.get("travel_s")
+            if isinstance(t, dict):                    # Pico 2.5.0: {"opening": s, "closing": s}
+                t = max([float(v) for v in t.values() if isinstance(v, (int, float)) and v > 0] or [0])
+            return max(5.0, float(t or self.cfg().get("travel") or 40))
         except (TypeError, ValueError):
             return 40.0
 
@@ -485,7 +488,7 @@ class GatePico:
         if not self.active() or not c.get("push_offline", True):
             return
         now = self.clock() if now is None else now
-        after = float(c.get("offline_push_s") or 60)
+        after = float(c.get("offline_push_s") or 20)
         rep = float(c.get("offline_repeat_h") or 0) * 3600
         name = self.gate_name()
         ip = _base(c.get("url")).replace("http://", "")
@@ -545,6 +548,7 @@ class GatePico:
             if not running:
                 self._event("cmd", f"Stopp ({who}): Tor steht – nichts gesendet")
                 return {"ok": True, "sent": False, "text": f"{name} steht – Stopp nicht nötig"}
+        prev_check = (self.status or {}).get("start_check")
         try:
             code, body = self.post(c["url"], pc, CMD_TIMEOUT, c.get("token"))
         except Exception as e:
@@ -576,11 +580,31 @@ class GatePico:
                     model.sync(None, 1 if pc == "open" else -1, f"Tor-Pico {CMD_TEXT[pc]}")
                 except Exception as e:
                     print(f"[TOR-PICO] Torstellung: {e}", flush=True)
+        started, retried = body.get("started"), body.get("retried")
+        if sent and pc in ("open", "close") and body.get("start_check") == "pending":
+            # fw ≥ 2.6.1: Pico prüft im Hintergrund, ob der Motor anläuft (wiederholt den Impuls sonst 1×) – Ergebnis in
+            # /status start_check {cmd, started, retried, time}. Bis ~7 s nachlesen, bis ein neues Ergebnis da ist.
+            end = self.clock() + 7.0
+            while self.clock() < end:
+                self.sleep_fn(0.5)
+                try:
+                    st2 = self.fetch(c["url"], 2.0)
+                except Exception:
+                    continue
+                sc = (st2 or {}).get("start_check")
+                if isinstance(sc, dict) and sc != prev_check and sc.get("started") is not None:
+                    started, retried = sc.get("started"), sc.get("retried")
+                    break
+        body = {**body, "retried": retried}
+        if sent and pc in ("open", "close") and started is False:
+            self._event("cmd", f"{CMD_TEXT[pc]}: Tor hat nicht reagiert")
+            return {"ok": True, "sent": True, "started": False, "retried": body.get("retried"),
+                    "text": f"{name}: Tor hat auf „{CMD_TEXT[pc]}“ nicht reagiert – bitte am Tor nachsehen"}
         if sent:
-            text = f"{name}: {CMD_TEXT[pc]} gesendet"
+            text = f"{name}: {CMD_TEXT[pc]} gesendet" + (" (2. Impuls nötig)" if body.get("retried") else "")
         else:
             text = f"{name} stand schon – Stopp nicht nötig"
-        return {"ok": True, "sent": sent, "text": text}
+        return {"ok": True, "sent": sent, "started": started, "retried": body.get("retried"), "text": text}
 
     def _model_for_cmd(self):
         try:
