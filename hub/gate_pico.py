@@ -348,6 +348,17 @@ class GatePico:
             return s["dir"]
         return None
 
+    def _hub_stopped(self, since):
+        """Hub-Impuls (KNX step/stop aus App, Fußgänger-Ablauf, Tor-Karte, Wind) während dieser Fahrt, der sie angehalten
+        hat? GateModel steht dann auf dir 0 mit „seen“ nach dem Motorstart (2.66.5, Michael 9.12.: Fußgänger 3,5 s → war „offen“)."""
+        try:
+            model, _ = self.model_fn(self.gate_key())
+            s = model.s if model is not None else None
+        except Exception:
+            s = None
+        return bool(s and s.get("seen") and s["seen"] >= since - 0.5 and s.get("dir") == 0
+                    and not str(s.get("by") or "").startswith("Tor-Pico"))
+
     def _learn(self, d, now):
         """Motor-Flanken → gelernte Stellung; ergänzt d (position/motion), solange der Pico keine Endlagen hat."""
         running = d["motion"] in ("opening", "closing", "running")
@@ -371,7 +382,8 @@ class GatePico:
             self._pending = None
             self._event("run", "Motor läuft: " + {1: "öffnet", -1: "schließt"}.get(self._run_dir, "Richtung unbekannt"))
         elif not running and self._run_since is not None:  # Motor steht wieder
-            stopped = self._stop_at is not None and self._stop_at >= self._run_since - 0.5
+            stopped = (self._stop_at is not None and self._stop_at >= self._run_since - 0.5) \
+                or self._hub_stopped(self._run_since)
             if stopped:
                 pos = "between"
             elif self._run_dir == 1:
