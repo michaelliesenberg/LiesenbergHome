@@ -6,8 +6,10 @@ Jedes Tor hat zwei LUXOR-Impuls-Ausgänge: „öffnen“ (fährt immer auf, bei 
   zu:  aus der Schätzung – offen → ein Start/Stop-Impuls; fährt auf → stoppen und zufahren; schon zu oder fährt
        schon zu → nichts; Stellung unsicher (lange kein Hub-Befehl, Handsender, Zentral aus) → öffnen, anhalten, zufahren.
 
-Für Szenen und Siri gibt es je Tor ein Gerät (Typ Tor, nur mit Tor-Recht): gate:<key>:zu.
-„Auf“ braucht es nicht (Michael 31.10.): der „öffnen“-Ausgang wirkt immer richtig.
+Für Szenen und Siri gibt es je Tor drei Geräte (Typ Tor, nur mit Tor-Recht): gate:<key>:auf|stopp|zu.
+Michael 9.12.: einfache Szenen Auf / Stopp / Zu je Tor. Die Stellung kommt jetzt vom Tor-Pico (Motor an/aus):
+  auf:   offen oder fährt schon auf → nichts, sonst „öffnen“-Impuls.
+  stopp: nur wenn der Tor-Pico „Motor läuft“ meldet → ein Start/Stop-Impuls (im Stand würde er das Tor starten).
 Einstellung in gate-smart.json (wird beim ersten Mal aus den LUXOR-Namen „Tor außen/innen öffnen/schließen“ belegt;
 Michael 20.11.: Süd = außen, Nord = innen):
 
@@ -49,6 +51,24 @@ def swap_sides(cfg):
     return out
 
 
+def plan_open(est):
+    """„Tor auf“ → (Impulse, Begründung). Der „öffnen“-Ausgang fährt immer auf (bei offenem Tor wirkungslos)."""
+    if est.get("dir") == 1:
+        return [], "fährt schon auf"
+    if est.get("known") and est.get("pos") is not None and est["pos"] >= 0.99 and est.get("dir") in (0, None):
+        return [], "ist schon offen"
+    return [{"pulse": "open"}], "öffnen"
+
+
+def plan_stop(running):
+    """„Tor Stopp“ → (Impulse, Begründung). running = Tor-Pico frisch gelesen (True/False/None = unbekannt)."""
+    if running is True:
+        return [{"pulse": "step"}], "fährt → anhalten"
+    if running is False:
+        return [], "steht schon"
+    raise RuntimeError("Stopp geht nur, wenn der Tor-Pico erreichbar ist (sonst könnte der Impuls das Tor starten)")
+
+
 def plan_close(est, travel, stale=gate_ped.STALE):
     """„Tor zu“ aus der Schätzung → (Impulse/Wartezeiten, Begründung)."""
     pos, d, age = est["pos"], est["dir"], est.get("age")
@@ -73,8 +93,11 @@ def plan_close(est, travel, stale=gate_ped.STALE):
 
 
 class SmartGates:
-    def __init__(self, command_fn, struct_fn=None, busy_fn=None, sleep_fn=time.sleep):
+    ACTS = (("auf", "auf"), ("stopp", "Stopp"), ("zu", "zu"))
+
+    def __init__(self, command_fn, struct_fn=None, busy_fn=None, sleep_fn=time.sleep, running_fn=None):
         self.command_fn, self.struct_fn, self.sleep_fn = command_fn, struct_fn, sleep_fn
+        self.running_fn = running_fn           # key → Tor-Pico „Motor läuft“ (frisch) True/False/None
         self.busy_fn = busy_fn                 # → True, wenn der Fußgänger-Ablauf läuft (gleiches Tor nicht stören)
         self._locks = {}
         self._sent = {}                        # Ausgang → Zeit des letzten Hub-Impulses (eigene Impulse beim Mitlesen ignorieren)
@@ -183,8 +206,9 @@ class SmartGates:
         """[(Raum-Gerät „öffnen“, virtuelles Gerät)] – kommen in den Raum des Tors."""
         out = []
         for key, g in self.gates().items():
-            out.append((g["open"], {"id": f"{PREFIX}{key}:zu", "name": f"{g['name']} zu",
-                                    "kind": "gate", "restricted": True}))
+            for act, word in self.ACTS:
+                out.append((g["open"], {"id": f"{PREFIX}{key}:{act}", "name": f"{g['name']} {word}",
+                                        "kind": "gate", "restricted": True}))
         return out
 
     def command(self, vid, by=""):
@@ -193,16 +217,31 @@ class SmartGates:
             g = self.gates()[key]
         except (ValueError, KeyError):
             raise KeyError(vid)
-        if act != "zu":
+        if act not in ("auf", "stopp", "zu"):
             raise KeyError(vid)
-        if self.busy_fn and self.busy_fn(g):
+        if act != "stopp" and self.busy_fn and self.busy_fn(g):
             raise RuntimeError("Fußgänger-Ablauf läuft gerade – bitte warten")
         lock = self._locks.setdefault(key, threading.Lock())
         if not lock.acquire(blocking=False):
             raise RuntimeError(f"{g['name']}: läuft schon")
         m = self.model(g)
         est = m.estimate()
-        steps, why = plan_close(est, float(g.get("travel") or gate_ped.TRAVEL))
+        try:
+            if act == "auf":
+                steps, why = plan_open(est)
+            elif act == "stopp":
+                running = None
+                if self.running_fn:
+                    try:
+                        running = self.running_fn(key)
+                    except Exception as e:
+                        print(f"[TOR] {g['name']}: Tor-Pico lesen: {e}", flush=True)
+                steps, why = plan_stop(running)
+            else:
+                steps, why = plan_close(est, float(g.get("travel") or gate_ped.TRAVEL))
+        except Exception:
+            lock.release()
+            raise
         print(f"[TOR] {g['name']} {act} ({by or 'Befehl'}): geschätzt {gate_ped._fmt(est)} – {why}", flush=True)
         if not any("wait" in s for s in steps):
             try:
@@ -228,19 +267,25 @@ class SmartGates:
                 self.sleep_fn(s["wait"])
 
     # ---- Szenen „Tor Süd zu“, „Tor Nord zu“ einmal anlegen (danach frei änderbar oder löschbar)
+    SCENES_VERSION = 1                         # Szenen nur für „zu“ (Michael 9.12.: Auf/Stopp/Zu als Tor-Karte in der App)
+
     def seed_scenes(self, scenes):
         cfg = self.load()
-        if cfg.get("scenes") or not self.gates():
+        done = cfg.get("scenes")
+        done = 1 if done is True else int(done or 0)
+        if done >= self.SCENES_VERSION or not self.gates():
             return False
         names = {s.get("name", "").strip().lower() for s in scenes.scenes}
         icon = next((s.get("icon") for s in scenes.scenes if "tor" in s.get("name", "").lower() and s.get("icon")), None)
         for _, v in self.virtual():
+            if not v["id"].endswith(":zu"):
+                continue                           # auf/Stopp: nur Geräte (Siri, eigene Szenen) + Tor-Karte, keine Szene
             if v["name"].lower() not in names:
                 sc = {"name": v["name"], "actions": [{"fid": v["id"], "name": v["name"], "on": True}]}
                 if icon:
                     sc["icon"] = icon
                 scenes.upsert(sc)
                 print(f"[TOR] Szene „{v['name']}“ angelegt", flush=True)
-        cfg["scenes"] = True
+        cfg["scenes"] = self.SCENES_VERSION
         self.save(cfg)
         return True

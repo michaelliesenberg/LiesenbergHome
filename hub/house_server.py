@@ -259,7 +259,7 @@ def _wrap_pedestrian(obj):
         return s
 
     def command(did, cmd):
-        if did.startswith("gate:"):                   # Tor Süd/Nord zu
+        if did.startswith("gate:"):                   # Tor Süd/Nord auf / Stopp / zu
             if not cmd.get("trigger") and not cmd.get("on"):
                 return None
             try:
@@ -1301,7 +1301,7 @@ smart_gates.watch(_read_on)                         # Wandtaster am Tor → Tors
 
 
 def _seed_gate_scenes():
-    """Szenen „Tor Süd zu“, „Tor Nord zu“ einmal anlegen, sobald LUXOR geladen ist."""
+    """Szenen „Tor Süd/Nord auf, Stopp, zu“ einmal anlegen, sobald LUXOR geladen ist."""
     for _ in range(20):
         try:
             if home() is not None:
@@ -1379,6 +1379,22 @@ gate_picos = {k: _gate_pico.GatePico(
     lambda title, body: push.send("weekly", title, body, aps_extra={"interruption-level": "time-sensitive"}),
     alert_fn=_gate_alert, key=k, name_fn=_gate_name, state_dir=hub_config.DATA_DIR) for k in ("sued", "nord")}
 gate_pico = gate_picos[(hub_config.get("gate_pico") or {}).get("gate") or "sued"]   # alte Schnittstelle (eine Seite)
+
+
+def _pico_running(key):
+    """Tor-Pico frisch lesen: Motor läuft? → True/False, None = kein Pico / nicht erreichbar (für „Tor … Stopp“)."""
+    gp = gate_picos.get(key)
+    if gp is None or not gp.active():
+        return None
+    try:
+        st = gp.fetch(gp.cfg()["url"], 2.0)
+    except Exception:
+        return None
+    r = st.get("motor_running") if isinstance(st, dict) else None
+    return r if isinstance(r, bool) else None
+
+
+smart_gates.running_fn = _pico_running
 for _gp in gate_picos.values():
     _gp.loop()
 
@@ -1426,10 +1442,13 @@ def _gate_pico_info(gp=None):
     if g:
         e = smart_gates.model(g).estimate()
         est = {**e, "text": _gate_ped._fmt(e)}
-        devs = [g["open"], g["step"], f"{_gate_smart.PREFIX}{key}:zu"]
+        devs = [g["open"], g["step"]] + [f"{_gate_smart.PREFIX}{key}:{a}" for a, _ in _gate_smart.SmartGates.ACTS]
         if pedestrian.load()["devices"].get("open") == g["open"]:
             devs.append(PED_ID)
-    return gp.info(est, g["name"] if g else None, devs)
+    out = gp.info(est, g["name"] if g else None, devs)
+    if g:
+        out["smart"] = True                           # 2.66.4: Tor-Karte Auf/Stopp/Zu über /api/gate/smart (KNX + Pico-Stellung)
+    return out
 
 
 @app.get("/api/gate/pico")
@@ -1460,6 +1479,28 @@ def gate_pico_command(gate: str, cmd: str, p=Depends(person)):
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {**r, "pico": _gate_pico_info(gp)}
+
+
+@app.post("/api/gate/smart/{gate}/{act}")
+def gate_smart_command(gate: str, act: str, p=Depends(person)):
+    """Tor-Karte (Michael 9.12.): auf | stopp | zu. Auf/Zu über KNX mit der Stellung vom Tor-Pico, Stopp nur wenn der
+    Tor-Pico „Motor läuft“ meldet. → {ok, why, text, pico}"""
+    _need_gate(p)
+    if gate not in smart_gates.gates() or act not in ("auf", "stopp", "zu"):
+        raise HTTPException(status_code=404, detail="Unbekanntes Tor oder Befehl")
+    try:
+        r = smart_gates.command(f"{_gate_smart.PREFIX}{gate}:{act}", p["name"])
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Unbekanntes Tor")
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    name = smart_gates.gates()[gate]["name"]
+    word = {"auf": "Auf", "stopp": "Stopp", "zu": "Zu"}[act]
+    why = r.get("why") or ""
+    sent = why not in ("fährt schon auf", "ist schon offen", "steht schon", "fährt schon zu", "ist schon zu")
+    gp = gate_picos.get(gate)
+    return {**r, "sent": sent, "text": f"{name}: {word} – {why}" if why else f"{name}: {word} gesendet",
+            "pico": _gate_pico_info(gp) if gp is not None and gp.active() else None}
 
 
 @app.get("/api/wind-gate")

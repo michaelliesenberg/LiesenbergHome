@@ -1,8 +1,8 @@
 {
  "name": "liesenberg-home-hub",
- "version": "2.66.3",
- "file": "hub-2.66.3.tar.gz",
- "sha256": "dca81fb0718ad2cc941bac2197fec9c0002adaed4b873d9fb614e451ee8adb2e",
+ "version": "2.66.4",
+ "file": "hub-2.66.4.tar.gz",
+ "sha256": "e8dde1f6fbca6a6c7a109a013d840599ae9552a6c47396470c89dc6ada82ef9e",
  "files": [
   "VERSION",
   "appliance_learn.py",
@@ -60,6 +60,6 @@
   "vacuums.py",
   "wind_gate.py"
  ],
- "notes": "",
- "created": 1796584244
+ "notes": "Tor-Karte: Tor S\u00fcd/Nord mit Bild + Auf/Stopp/Zu \u00fcber den Szenen",
+ "created": 1796844086
 }
