@@ -84,6 +84,8 @@ class GateModel:
         self.s = {"pos0": None, "dir": None, "since": clock(), "last": None, "by": None, "seen": None}
         # echte Rückmeldung (Tor-Pico, gate_pico.py): () → {"pos": 0/1/None, "dir": 1/-1/0} oder None (offline/unklar)
         self.feedback = None
+        self.open_failed_at = None   # 2.66.7: Tor-Pico: „öffnen“ startete den Motor nicht (Tor stand offen)
+        self.ped_at = None      # 2.66.7: Fußgänger-Ablauf gestartet (Hub-Uhr) – Tor-Pico lernt die Spaltfahrt als Zwischenstellung
         try:
             with open(path) as f:
                 d = json.load(f)
@@ -236,9 +238,15 @@ class GateModel:
                 s.update(pos0=pos0, dir=new, since=since)
                 if new in (1, -1):
                     s["last"] = new
-            s["by"] = by or s["by"]
+            # 2.66.7: nie das alte „by“ behalten – sonst blieb nach einem Pico-Sync „Tor-Pico“ stehen, und der Tor-Pico
+            # hielt den Stopp-Impuls des Fußgänger-Ablaufs für seinen eigenen (→ „gelernt: offen“ statt Zwischenstellung)
+            s["by"] = by or "Hub"
             s["seen"] = now
+            s["role"] = role                                  # 2.66.7: Tor-Pico prüft, ob „öffnen“ den Motor startete
             self._save()
+
+    def mark_pedestrian(self, now=None):
+        self.ped_at = self.clock() if now is None else now
 
     def forget(self):
         with self._lock:
@@ -297,6 +305,37 @@ def plan(est, travel, gap, stale=STALE):
     # sonst (steht nach Zufahrt, fährt auf/zu): öffnen → Stopp → zu (wie der bisherige Ablauf)
     return ([{"pulse": "open"}, {"wait": 1.0}, {"pulse": "step"}, {"wait": 1.0}, {"pulse": "step"},
              w(min(1.0, pos + 3 / T) * T + M)] + tail, f"Tor bei {pos:.0%} → anhalten, zufahren")
+
+
+OPEN_FAILED = "Tor-Pico: öffnen ohne Wirkung"     # gate_pico: „öffnen“ startete den Motor nicht → Tor stand offen
+
+
+def open_failed(model, since):
+    """Hat der Tor-Pico seit since gemeldet, dass „öffnen“ nichts bewirkt hat (Tor stand ganz offen)?"""
+    at = getattr(model, "open_failed_at", None)
+    return isinstance(at, (int, float)) and at >= since
+
+
+def replan_open_failed(steps, i, gap, travel):
+    """2.66.7 (Michael 10.12.): Schritt i ist der Stopp-Impuls nach „öffnen → Spalt“, aber das Tor stand ganz offen –
+    der Impuls würde es zufahren und kein Spalt bliebe. Neu wie „von ganz offen“: zufahren, warten bis zu (höchstens
+    Fahrzeit + 5 s), dann Spalt öffnen und stoppen."""
+    new = [{"pulse": "step"}, {"wait_closed": round(travel + 5, 1)}, {"pulse": "open"}, {"wait": gap}, {"pulse": "step"}]
+    return steps[:i] + new + steps[i + 1:]
+
+
+def is_gap_stop(steps, i):
+    """Ist Schritt i der Stopp-Impuls direkt nach „öffnen“ + Warten (der Spalt)?"""
+    return i >= 2 and "pulse" in steps[i] and steps[i - 1].get("wait") is not None \
+        and steps[i - 2].get("pulse") == "open"
+
+
+def closed_now(model):
+    try:
+        e = model.estimate()
+    except Exception:
+        return False
+    return e.get("dir") == 0 and e.get("pos") is not None and e["pos"] <= 0.01
 
 
 class Pedestrian:
@@ -374,6 +413,10 @@ class Pedestrian:
             gp = self.pico_fn() if self.pico_fn else None
         except Exception as e:
             print(f"[TOR] Fußgänger über Pico: {e}", flush=True)
+        try:
+            self.model.mark_pedestrian()
+        except Exception:
+            pass
         if gp is not None:
             return self._start_pico(gp, cfg, who)
         why = "eingestellte Abfolge"
@@ -485,8 +528,18 @@ class Pedestrian:
 
     def _run(self, cfg, who):
         result = "ok"
+        steps, i, opened_at, replanned = list(cfg["steps"]), 0, None, False
         try:
-            for i, s in enumerate(cfg["steps"]):
+            while i < len(steps):
+                s = steps[i]
+                if not replanned and opened_at is not None and is_gap_stop(steps, i) \
+                        and open_failed(self.model, opened_at):
+                    replanned = True
+                    steps = replan_open_failed(steps, i, steps[i - 1]["wait"], float(cfg.get("travel") or TRAVEL))
+                    self.state["steps"] = steps
+                    self.state["why"] = "Tor stand offen („öffnen“ ohne Wirkung) → zufahren, dann Spalt"
+                    print("[TOR] Fußgänger: „öffnen“ ohne Wirkung, Tor stand offen → neu: zufahren, dann Spalt", flush=True)
+                    s = steps[i]
                 self.state["step"] = i
                 self.state["stepStarted"] = time.time()
                 if self._cancel.is_set():
@@ -499,10 +552,19 @@ class Pedestrian:
                     except Exception as e:
                         result = f"Fehler bei Schritt {i + 1} ({s['pulse']}): {e}"
                         break
+                    if s["pulse"] == "open":
+                        opened_at = self.model.clock() - 0.5
+                elif "wait_closed" in s:
+                    t0 = time.time()
+                    end = t0 + s["wait_closed"]
+                    while time.time() < end and not self._cancel.is_set() \
+                            and not (time.time() - t0 >= 3 and closed_now(self.model)):
+                        self.sleep_fn(0.25)
                 else:
                     end = time.time() + s["wait"]
                     while time.time() < end and not self._cancel.is_set():
                         self.sleep_fn(min(0.1, max(0.0, end - time.time())))
+                i += 1
         finally:
             self.state.update({"running": False, "step": None,
                                "last": {"at": time.time(), "result": result, "by": who, "run": self.state.get("run")}})

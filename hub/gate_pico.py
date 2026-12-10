@@ -164,6 +164,14 @@ class GatePico:
         self._run_dir = None                 # Richtung dieser Fahrt (+1 auf, -1 zu, None unbekannt)
         self._pending = None                 # (Richtung, Zeit) eigener Auf/Zu-Befehl
         self._stop_at = None                 # letzter gesehener Stopp-Impuls (Lichtschranke, Funk, App)
+        # 2.66.7 (Michael 10.12.): Fußgänger-Lauf erkennen, egal auf welchem Weg (Hub-Plan, Pico-Ablauf, Taster)
+        self._ped_at = None                  # Hub hat den Pico-Fußgänger gestartet
+        self._ped_run = False                # diese Motorfahrt gehört zu einem Fußgänger-Ablauf
+        self._run_base = None                # live_pos beim Motorstart
+        self._last_run_start = None          # letzter Motorstart (Hub-Uhr)
+        self._open_checked = None            # „öffnen“-Impuls (seen), der schon geprüft ist
+        self._stop_live = False              # live_pos aus der eben gestoppten Fahrt gerechnet
+        self._hold_between = False           # nach gestoppter Fahrt: Pico-„open“ ohne Endschalter nicht glauben
         self.live_pos = {"open": 1.0, "closed": 0.0}.get(self.learned.get("pos"))   # 0 zu … 1 offen (für die Animation)
         self._live_at = None
         self._lock = threading.RLock()
@@ -269,7 +277,7 @@ class GatePico:
                     self._event("stop", f"Stopp: {ls.get('reason') or '?'}")
                     self._stop_at = now
                 self._prev_stop = ls
-            d = self._learn(d, now)
+            d = self._learn(d, now, st)
             self._update_live(d, st, now)
             self.status, self.derived, self.last_ok, self.fails, self.error = st, d, now, 0, None
             if st.get("photocell_source_ok") is False and (st.get("photocell_detail") or {}).get("role") == "peer":
@@ -291,6 +299,9 @@ class GatePico:
                     self._event("position", text_of(d))
                     print(f"[TOR-PICO] {text_of(d)}", flush=True)
                 fb = feedback_of(d)
+                if fb is not None and fb["pos"] is None and fb["dir"] == 0 and d["position"] == "between" \
+                        and self._stop_live and self.live_pos is not None and 0 < self.live_pos < 1:
+                    fb = {"pos": self.live_pos, "dir": 0}  # 2.66.7: gestoppt → Schätzung auf die Pico-Stellung
                 if model is not None and fb is not None:
                     try:
                         model.sync(fb["pos"], fb["dir"], "Tor-Pico")
@@ -356,15 +367,71 @@ class GatePico:
             s = model.s if model is not None else None
         except Exception:
             s = None
-        return bool(s and s.get("seen") and s["seen"] >= since - 0.5 and s.get("dir") == 0
+        # 2.66.7: Impuls muss NACH dem gesehenen Motorstart kommen – ein Start/Stop-Impuls, der die Fahrt erst gestartet
+        # hat (Tor stand, Hub dachte „fährt“), ist kein Stopp (Michael 10.12.: Tor offen, Hub dachte zu → „82 %“)
+        return bool(s and s.get("seen") and s["seen"] > since and s.get("dir") == 0
                     and not str(s.get("by") or "").startswith("Tor-Pico"))
 
-    def _learn(self, d, now):
+    def _ped_active(self, now):
+        """Läuft gerade ein Fußgänger-Ablauf? Pico meldet ihn (fw ≥ 2.5.0), der Hub hat ihn eben gestartet, oder der
+        Fußgänger-Ablauf/die Tor-Karte hat die Torstellung markiert (GateModel.ped_at)."""
+        st = self.status or {}
+        if st.get("pedestrian_busy") is True or (st.get("pedestrian") or {}).get("state") == "running":
+            return True
+        if self._ped_at is not None and now - self._ped_at <= 10:
+            return True
+        try:
+            model, _ = self.model_fn(self.gate_key())
+            at = getattr(model, "ped_at", None) if model is not None else None
+        except Exception:
+            at = None
+        return isinstance(at, (int, float)) and 0 <= now - at <= 10
+
+    def _check_open_pulse(self, now):
+        """Hub hat „öffnen“ gesendet, der Motor läuft aber 2 s später immer noch nicht → das Tor steht ganz offen
+        („öffnen“ wirkt nur dort nicht). Michael 10.12.: Tor war offen, Hub glaubte „zu“ – der Fußgänger-Stopp-Impuls fuhr
+        es dann zu und der Hub las die Fahrt als Auffahrt. Jetzt: Stellung auf „offen“ korrigieren, bevor der nächste
+        Impuls kommt (dann rechnet die Schätzung „Start/Stop aus offen → schließt“)."""
+        try:
+            model, _ = self.model_fn(self.gate_key())
+            s = model.s if model is not None else None
+        except Exception:
+            model, s = None, None
+        if not s or s.get("role") != "open" or s.get("dir") != 1 or not s.get("seen") \
+                or str(s.get("by") or "").startswith("Tor-Pico"):
+            return
+        seen = s["seen"]
+        if self._open_checked == seen or not (2.0 <= now - seen <= 10.0):
+            return
+        if self._last_run_start is not None and self._last_run_start >= seen - 0.5:
+            return
+        self._open_checked = seen
+        self.learned = {"pos": "open", "dir": 1, "at": now, "by": "öffnen ohne Wirkung"}
+        self._save_learned()
+        self.live_pos = 1.0
+        self._event("learn", "„Öffnen“ ohne Motorlauf → Tor ist offen")
+        print(f"[TOR-PICO] {self.gate_name()}: „öffnen“ ohne Motorlauf → Tor steht offen (Schätzung korrigiert)", flush=True)
+        try:
+            model.open_failed_at = now
+            model.sync(1.0, 0, "Tor-Pico: öffnen ohne Wirkung")
+        except Exception as e:
+            print(f"[TOR-PICO] Torstellung: {e}", flush=True)
+
+    def _learn(self, d, now, st=None):
         """Motor-Flanken → gelernte Stellung; ergänzt d (position/motion), solange der Pico keine Endlagen hat."""
         running = d["motion"] in ("opening", "closing", "running")
         L = self.learned
+        if st is not None:
+            self.status = st                                # für _ped_active (Pico-Fußgängerzustand dieser Antwort)
+        if not running and self._run_since is None:
+            self._check_open_pulse(now)
         if running and self._run_since is None:            # Motor startet
             self._run_since = now
+            self._last_run_start = now
+            self._stop_live = False
+            self._ped_run = False
+            self._hold_between = False
+            self._run_base = self.live_pos
             if d["motion"] in ("opening", "closing"):
                 self._run_dir = 1 if d["motion"] == "opening" else -1
             elif self._pending and now - self._pending[1] <= 5:
@@ -380,10 +447,18 @@ class GatePico:
             else:
                 self._run_dir = None
             self._pending = None
+            if self._ped_active(now):
+                self._ped_run = True
             self._event("run", "Motor läuft: " + {1: "öffnet", -1: "schließt"}.get(self._run_dir, "Richtung unbekannt"))
-        elif not running and self._run_since is not None:  # Motor steht wieder
+        elif running and self._ped_active(now):
+            self._ped_run = True
+        if not running and self._run_since is not None:    # Motor steht wieder
+            ran = now - self._run_since
             stopped = (self._stop_at is not None and self._stop_at >= self._run_since - 0.5) \
                 or self._hub_stopped(self._run_since)
+            # Fußgänger endet immer mit „auf → Spalt → Stopp“: eine kurze Auffahrt darin ist nie „ganz offen“
+            ped = self._ped_run and self._run_dir != -1 and ran < 0.9 * self.travel()
+            stopped = stopped or ped
             if stopped:
                 pos = "between"
             elif self._run_dir == 1:
@@ -396,9 +471,21 @@ class GatePico:
             self._save_learned()
             self._event("learn", {"open": "Gelernt: offen", "closed": "Gelernt: zu",
                                   "between": "Gelernt: Zwischenstellung (gestoppt)"}.get(pos, "Stellung unbekannt"))
-            print(f"[TOR-PICO] {self.gate_name()}: Motor aus nach {now - self._run_since:.0f} s → {pos or 'unbekannt'}", flush=True)
-            self._run_since, self._run_dir = None, None
+            self._stop_live = stopped
+            if stopped and self._run_dir in (1, None):     # Spalt: Stellung = Laufzeit / Fahrzeit ab Startstellung
+                base = self._run_base if self._run_base is not None and self._run_base < 0.97 else 0.0
+                self.live_pos = max(0.03, min(0.97, base + ran / self.travel()))
+            elif stopped and self._run_dir == -1 and self._run_base is not None:
+                self.live_pos = max(0.03, min(0.97, self._run_base - ran / self.travel()))
+            self._hold_between = stopped
+            print(f"[TOR-PICO] {self.gate_name()}: Motor aus nach {ran:.0f} s → {pos or 'unbekannt'}"
+                  f"{' (Fußgänger)' if self._ped_run else ''}", flush=True)
+            self._run_since, self._run_dir, self._ped_run = None, None, False
         d = dict(d)
+        if not running and self._hold_between and d["position"] == "open" \
+                and (self.status or {}).get("fully_open") is not True:
+            d["position"] = "between"                      # Pico rät „offen“ nach gestoppter Fahrt – ohne Endschalter nicht
+            d["learned"] = True
         if d["position"] == "unknown":                     # Pico hat keine Endlagen → gelernte Stellung zeigen
             if running:
                 d["position"] = "between"
@@ -453,6 +540,7 @@ class GatePico:
             self._event("cmd", f"Fußgänger ({who}): {msg}")
             raise RuntimeError(f"{self.gate_name()}: Fußgänger abgelehnt ({msg})")
         self._event("cmd", f"Fußgänger ({who})")
+        self._ped_at = self.clock()
         print(f"[TOR-PICO] {self.gate_name()}: Fußgänger von {who} → {body}", flush=True)
         return body
 

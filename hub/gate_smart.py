@@ -248,11 +248,15 @@ class SmartGates:
         except Exception:
             lock.release()
             raise
+        try:
+            self.model(g).mark_pedestrian()
+        except Exception:
+            pass
         print(f"[TOR] {g['name']} Fußgänger ({by or 'Befehl'}): geschätzt {gate_ped._fmt(est)} – {why}", flush=True)
 
         def bg():
             try:
-                self._run(g, steps)
+                self._run(g, steps, gap_replan=True)
             except Exception as e:
                 print(f"[TOR] {g['name']} Fußgänger: {e}", flush=True)
                 try:
@@ -314,12 +318,29 @@ class SmartGates:
             threading.Thread(target=bg, daemon=True).start()
         return {"ok": True, "why": why, "seconds": sum(s.get("wait", 0) for s in steps)}
 
-    def _run(self, g, steps):
-        for s in steps:
+    def _run(self, g, steps, gap_replan=False):
+        steps, i, opened_at, replanned, m = list(steps), 0, None, False, self.model(g)
+        while i < len(steps):
+            s = steps[i]
+            if gap_replan and not replanned and opened_at is not None and gate_ped.is_gap_stop(steps, i) \
+                    and gate_ped.open_failed(m, opened_at):
+                replanned = True                       # 2.66.7: Tor stand offen → zufahren, dann Spalt
+                steps = gate_ped.replan_open_failed(steps, i, steps[i - 1]["wait"],
+                                                    float(g.get("travel") or gate_ped.TRAVEL))
+                print(f"[TOR] {g['name']} Fußgänger: „öffnen“ ohne Wirkung → neu: zufahren, dann Spalt", flush=True)
+                s = steps[i]
             if "pulse" in s:
                 self.command_fn(g[s["pulse"]], {"trigger": True})     # läuft durch den Hub → observe()
+                if s["pulse"] == "open":
+                    opened_at = m.clock() - 0.5
+            elif "wait_closed" in s:
+                waited = 0.0
+                while waited < s["wait_closed"] and not (waited >= 3 and gate_ped.closed_now(m)):
+                    self.sleep_fn(0.25)
+                    waited += 0.25
             else:
                 self.sleep_fn(s["wait"])
+            i += 1
 
     # ---- Szenen „Tor Süd zu“, „Tor Nord zu“ einmal anlegen (danach frei änderbar oder löschbar)
     SCENES_VERSION = 1                         # Szenen nur für „zu“ (Michael 9.12.: Auf/Stopp/Zu als Tor-Karte in der App)
