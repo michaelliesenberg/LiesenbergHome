@@ -34,6 +34,7 @@ MAX_STEPS = 12
 POS_FILE = os.path.join(DATA_DIR, "gate-position.json")
 TRAVEL = 40.0           # Sekunden für eine volle Fahrt (zu → ganz offen), Michael: „nach 40 s ist es offen“
 MARGIN = 5.0            # Sicherheitszuschlag beim Zufahren
+CLOSED_EPS = 0.05       # 2.66.8 (Michael 10.12.): Schätzung ≤ 5 % = zu (gestoppte Zufahrt ohne Endschalter steht auf 3 %)
 STALE = 600.0           # so lange gilt die Schätzung nach dem letzten Hub-Impuls; danach „Tor vermutlich zu“
                         # (30.10.: über Nacht ohne Hub zugefahren – Selbstschließen/Handsender/Zentral aus)
 
@@ -242,6 +243,7 @@ class GateModel:
             # hielt den Stopp-Impuls des Fußgänger-Ablaufs für seinen eigenen (→ „gelernt: offen“ statt Zwischenstellung)
             s["by"] = by or "Hub"
             s["seen"] = now
+            s["cmd_seen"] = now                               # 2.66.8: letzter echter Befehl (Pico-Syncs ändern ihn nicht)
             s["role"] = role                                  # 2.66.7: Tor-Pico prüft, ob „öffnen“ den Motor startete
             self._save()
 

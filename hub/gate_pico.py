@@ -467,7 +467,8 @@ class GatePico:
                 pos = "closed"
             else:
                 pos = None
-            self.learned = {"pos": pos, "dir": self._run_dir, "at": now, "by": "stopp" if stopped else "endlage"}
+            self.learned = {"pos": pos, "dir": self._run_dir, "at": now, "by": "stopp" if stopped else "endlage",
+                            "ran": round(ran, 1)}
             self._save_learned()
             self._event("learn", {"open": "Gelernt: offen", "closed": "Gelernt: zu",
                                   "between": "Gelernt: Zwischenstellung (gestoppt)"}.get(pos, "Stellung unbekannt"))
@@ -495,6 +496,33 @@ class GatePico:
         if running and d["motion"] == "running" and self._run_dir in (1, -1):
             d["motion"] = "opening" if self._run_dir == 1 else "closing"
         return d
+
+    # ---- 2.66.8 (Michael 10.12.): Windschutz prüft seine Fahrt selbst über den Pico (Motor läuft ja/nein)
+    def motor_now(self):
+        """Pico frisch lesen → True/False (Motor läuft), None = nicht erreichbar/keine Angabe."""
+        if not self.active():
+            return None
+        try:
+            st = self.fetch(self.cfg()["url"], 2.0)
+        except Exception:
+            return None
+        r = st.get("motor_running") if isinstance(st, dict) else None
+        return r if isinstance(r, bool) else None
+
+    def ran_since(self, t):
+        """Ist der Motor nach Hub-Zeit t angelaufen (auch per Handsender/Funk, den der Hub sonst nicht sieht)?"""
+        return self._last_run_start is not None and self._last_run_start > t
+
+    def set_closed(self, by):
+        """Geprüft zu (Windschutz: Zufahrt endete von selbst) → gelernte Stellung zu, Richtung abwärts."""
+        with self._lock:
+            now = self.clock()
+            self.learned = {"pos": "closed", "dir": -1, "at": now, "by": by}
+            self._save_learned()
+            self.live_pos = 0.0
+            self._hold_between = False
+            self._stop_live = False
+            self._event("learn", f"Gelernt: zu ({by})")
 
     def travel(self, st=None):
         st = st if st is not None else (self.status or {})

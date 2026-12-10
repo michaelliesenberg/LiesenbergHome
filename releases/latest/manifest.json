@@ -1,8 +1,8 @@
 {
  "name": "liesenberg-home-hub",
- "version": "2.66.7",
- "file": "hub-2.66.7.tar.gz",
- "sha256": "6b97851fa973972a90b342dc75edb7f054894698d3908a3a793b2dbc659ef43f",
+ "version": "2.66.8",
+ "file": "hub-2.66.8.tar.gz",
+ "sha256": "ed301c39ce8112ba76bbf12b2e5cfe44e2c5209ee1196e944718f170bc5411bf",
  "files": [
   "VERSION",
   "appliance_learn.py",
@@ -60,6 +60,6 @@
   "vacuums.py",
   "wind_gate.py"
  ],
- "notes": "Fu\u00dfg\u00e4nger: Tor-Karte = echte Stellung (~8 % statt ganz offen); \u201e\u00f6ffnen\u201c ohne Motorlauf \u2192 Tor offen, Ablauf neu: zufahren, dann Spalt; Start/Stop-Impuls, der eine Fahrt startet, ist kein Stopp",
- "created": 1796885187
+ "notes": "Windschutz Tor: \u22645 % = zu, Sperre nach Wind-Schlie\u00dfen h\u00e4lt (nur Befehl/Motorlauf hebt sie auf), Pico-Probe \u00f6ffnen\u2192anhalten\u2192zufahren mit Endpr\u00fcfung, Mitteilung mit Endstellung (Thema Tor), Windschwelle 50 km/h (gespeicherte 40 \u2192 50)",
+ "created": 1796905288
 }

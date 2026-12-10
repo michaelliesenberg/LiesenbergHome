@@ -700,7 +700,7 @@ def attach(app, ctx):
                 'Fällt ein Pico aus, bekommen alle mit Tor-Recht eine Mitteilung.</p>' + "".join(parts) + '</div>')
 
     def _wind_gate_card(c, csrf):
-        d = {"enabled": True, "gates": ["sued"], "source": "speed", "kmh": 40, "seconds": 60, "clear_min": 10,
+        d = {"enabled": True, "gates": ["sued"], "source": "speed", "kmh": 50, "seconds": 60, "clear_min": 10,
              **(c.get("wind_gate") or {})}
         src = "".join(f'<option value="{k}" {"selected" if d.get("source") == k else ""}>{n}</option>'
                       for k, n in (("speed", "Windstärke messen (Hub)"), ("knx", "KNX-Windalarm der Wetterstation")))
@@ -731,8 +731,9 @@ def attach(app, ctx):
         ch = {"enabled": bool(f.get("enabled")),
               "gates": [k for k in ("sued", "nord") if f.get("g_" + k)],
               "source": f.get("source") if f.get("source") in ("speed", "knx") else "speed",
-              "kmh": num("kmh", 40, 5, 200), "seconds": num("seconds", 60, 5, 1800),
+              "kmh": num("kmh", 50, 5, 200), "seconds": num("seconds", 60, 5, 1800),
               "clear_min": num("clear_min", 10, 1, 240)}
+        ch["kmh_v"] = 2                       # 2.66.8: gespeicherter Wert ist bewusst gewählt – nicht mehr migrieren
         hub_config.update({"wind_gate": ch})
         return _done(request.state.tok, "haus", True, "Wind → Tor gespeichert.")
 

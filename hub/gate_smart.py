@@ -86,7 +86,7 @@ def plan_close(est, travel, stale=gate_ped.STALE):
         # geschlossenes Tor öffnet nur 1,5 s. (Früher: erst ganz auf, dann zu – öffnete 40 s.)
         return ([{"pulse": "open"}, {"wait": 1.5}, {"pulse": "step"}, {"wait": 2.0}, {"pulse": "step"}],
                 "Stellung unsicher → öffnen, anhalten, zufahren")
-    if pos <= 0.01:
+    if pos <= gate_ped.CLOSED_EPS:                     # 2.66.8: ≤ 5 % = zu (gestoppte Zufahrt steht ohne Endschalter auf 3 %)
         return [], "ist schon zu"
     if est["last"] == 1 or pos >= 0.99:
         return [{"pulse": "step"}], f"steht bei {pos:.0%} → zufahren"

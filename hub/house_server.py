@@ -1344,6 +1344,14 @@ def _wind_read(dp):
     return luxor.get(dp)
 
 
+try:                                          # 2.66.8 (Michael 10.12.): Standard 50 km/h, gespeicherte 40 → 50
+    _wind_mig = _wind_gate.migrate_kmh(hub_config.get("wind_gate") or {})
+    if _wind_mig:
+        hub_config.update({"wind_gate": _wind_mig})
+        if "kmh" in _wind_mig:
+            print(f"[WIND] Schwelle {_wind_gate.OLD_KMH} → {_wind_mig['kmh']} km/h (neuer Standard)", flush=True)
+except Exception as _e:
+    print(f"[WIND] Migration: {_e}", flush=True)
 wind_gate = _wind_gate.WindGate(
     smart_gates, _wind_read,
     lambda title, body: push.send("wx_gust", title, body, aps_extra={"interruption-level": "time-sensitive"}),
@@ -1412,6 +1420,10 @@ def _pico_running(key):
 
 
 smart_gates.running_fn = _pico_running
+# 2.66.8 (Michael 10.12.): Windschutz prüft seine Fahrt über den Tor-Pico und meldet die Endstellung (Thema Tor)
+wind_gate.pico_fn = lambda k: gate_picos.get(k)
+wind_gate.gate_push_fn = lambda title, body: push.send("gate", title, body, person_ids=_gate_people(),
+                                                       aps_extra={"interruption-level": "time-sensitive"})
 for _gp in gate_picos.values():
     _gp.loop()
 
