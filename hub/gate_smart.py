@@ -10,6 +10,9 @@ Für Szenen und Siri gibt es je Tor drei Geräte (Typ Tor, nur mit Tor-Recht): g
 Michael 9.12.: einfache Szenen Auf / Stopp / Zu je Tor. Die Stellung kommt jetzt vom Tor-Pico (Motor an/aus):
   auf:   offen oder fährt schon auf → nichts, sonst „öffnen“-Impuls.
   stopp: nur wenn der Tor-Pico „Motor läuft“ meldet → ein Start/Stop-Impuls (im Stand würde er das Tor starten).
+  fuss:  Michael 10.12.: Fußgänger-Button je Tor auf der Tor-Karte (kein Szenen-Gerät). Süd → der bestehende
+         Fußgänger-Ablauf (gate_ped.Pedestrian, auch über den Tor-Pico); Nord → gleiche Planung (gate_ped.plan) aus
+         der Nord-Schätzung/Pico-Nord-Stellung über die Nord-KNX-Ausgänge, gleiche Spaltzeit.
 Einstellung in gate-smart.json (wird beim ersten Mal aus den LUXOR-Namen „Tor außen/innen öffnen/schließen“ belegt;
 Michael 20.11.: Süd = außen, Nord = innen):
 
@@ -100,6 +103,9 @@ class SmartGates:
         self.running_fn = running_fn           # key → Tor-Pico „Motor läuft“ (frisch) True/False/None
         self.busy_fn = busy_fn                 # → True, wenn der Fußgänger-Ablauf läuft (gleiches Tor nicht stören)
         self._locks = {}
+        self.ped_fn = None                     # (key, g) → Funktion(who) für den bestehenden Fußgänger-Ablauf (Süd) oder None
+        self.ped_cfg_fn = None                 # → {"gap": s, "stale": s} vom Fußgänger-Ablauf (Spaltzeit, „vermutlich zu“)
+        self.blocked_fn = None                 # → Grund, warum gerade kein Ablauf starten darf (Panik) oder None
         self._sent = {}                        # Ausgang → Zeit des letzten Hub-Impulses (eigene Impulse beim Mitlesen ignorieren)
 
     # ---- Einstellung
@@ -211,12 +217,61 @@ class SmartGates:
                                         "kind": "gate", "restricted": True}))
         return out
 
+    def pedestrian(self, key, by=""):
+        """Fußgänger für Tor key → {ok, why, seconds}. Busy-Sperre wie auf/zu."""
+        g = self.gates().get(key)
+        if not g:
+            raise KeyError(key)
+        lock = self._locks.setdefault(key, threading.Lock())
+        if lock.locked():
+            raise RuntimeError(f"{g['name']}: läuft schon")
+        if self.busy_fn and self.busy_fn(g):
+            raise RuntimeError("Fußgänger-Ablauf läuft gerade – bitte warten")
+        start = self.ped_fn(key, g) if self.ped_fn else None
+        if start is not None:                  # Tor Süd: bestehender Ablauf (gate_ped.Pedestrian, ggf. Tor-Pico)
+            try:
+                r = start(by)
+            except ValueError as e:            # z. B. Ablauf nicht bestätigt, Panik
+                raise RuntimeError(str(e))
+            return {"ok": True, "why": r.get("why") or "", "seconds": r.get("seconds") or 0}
+        blocked = self.blocked_fn() if self.blocked_fn else None
+        if blocked:
+            raise RuntimeError(blocked)
+        pc = (self.ped_cfg_fn() if self.ped_cfg_fn else None) or {}
+        gap = float(pc.get("gap") or 3.5)
+        stale = float(pc.get("stale") or gate_ped.STALE)
+        if not lock.acquire(blocking=False):
+            raise RuntimeError(f"{g['name']}: läuft schon")
+        try:
+            est = self.model(g).estimate()
+            steps, why = gate_ped.plan(est, float(g.get("travel") or gate_ped.TRAVEL), gap, stale)
+        except Exception:
+            lock.release()
+            raise
+        print(f"[TOR] {g['name']} Fußgänger ({by or 'Befehl'}): geschätzt {gate_ped._fmt(est)} – {why}", flush=True)
+
+        def bg():
+            try:
+                self._run(g, steps)
+            except Exception as e:
+                print(f"[TOR] {g['name']} Fußgänger: {e}", flush=True)
+                try:
+                    self.model(g).forget()     # Impuls fehlgeschlagen → ob er wirkte, weiß der Hub nicht
+                except Exception:
+                    pass
+            finally:
+                lock.release()
+        threading.Thread(target=bg, daemon=True).start()
+        return {"ok": True, "why": why, "seconds": round(sum(s.get("wait", 0) for s in steps), 1)}
+
     def command(self, vid, by=""):
         try:
             _, key, act = vid.split(":")
             g = self.gates()[key]
         except (ValueError, KeyError):
             raise KeyError(vid)
+        if act == "fuss":
+            return self.pedestrian(key, by)
         if act not in ("auf", "stopp", "zu"):
             raise KeyError(vid)
         if act != "stopp" and self.busy_fn and self.busy_fn(g):

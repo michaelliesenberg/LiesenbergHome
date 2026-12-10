@@ -1300,6 +1300,23 @@ smart_gates = _gate_smart.SmartGates(
 smart_gates.watch(_read_on)                         # Wandtaster am Tor → Torstellung nachführen
 
 
+def _smart_ped(key, g):
+    """Tor-Karte „Fußgänger“: Tor mit dem eingerichteten Fußgänger-Ablauf (Süd) → bestehender Ablauf, sonst None."""
+    if pedestrian.load()["devices"].get("open") == g["open"]:
+        return pedestrian.start
+    return None
+
+
+def _smart_ped_cfg():
+    cfg = pedestrian.load()
+    return {"gap": _gate_ped.gap_seconds(cfg["steps"]) or 3.5, "stale": cfg["stale"]}
+
+
+smart_gates.ped_fn = _smart_ped
+smart_gates.ped_cfg_fn = _smart_ped_cfg
+smart_gates.blocked_fn = _panic_block
+
+
 def _seed_gate_scenes():
     """Szenen „Tor Süd/Nord auf, Stopp, zu“ einmal anlegen, sobald LUXOR geladen ist."""
     for _ in range(20):
@@ -1448,6 +1465,9 @@ def _gate_pico_info(gp=None):
     out = gp.info(est, g["name"] if g else None, devs)
     if g:
         out["smart"] = True                           # 2.66.4: Tor-Karte Auf/Stopp/Zu über /api/gate/smart (KNX + Pico-Stellung)
+        # 2.66.6: Fußgänger-Button je Tor (Süd: eingerichteter Ablauf muss bestätigt sein; Nord: Hub-Plan über KNX)
+        pcfg = pedestrian.load()
+        out["pedestrian"] = bool(pcfg["confirmed"]) if pcfg["devices"].get("open") == g["open"] else True
     return out
 
 
@@ -1483,10 +1503,10 @@ def gate_pico_command(gate: str, cmd: str, p=Depends(person)):
 
 @app.post("/api/gate/smart/{gate}/{act}")
 def gate_smart_command(gate: str, act: str, p=Depends(person)):
-    """Tor-Karte (Michael 9.12.): auf | stopp | zu. Auf/Zu über KNX mit der Stellung vom Tor-Pico, Stopp nur wenn der
-    Tor-Pico „Motor läuft“ meldet. → {ok, why, text, pico}"""
+    """Tor-Karte (Michael 9.12.): auf | stopp | zu | fuss (10.12.). Auf/Zu über KNX mit der Stellung vom Tor-Pico, Stopp
+    nur wenn der Tor-Pico „Motor läuft“ meldet, Fußgänger: Süd bestehender Ablauf, Nord Hub-Plan. → {ok, why, text, pico}"""
     _need_gate(p)
-    if gate not in smart_gates.gates() or act not in ("auf", "stopp", "zu"):
+    if gate not in smart_gates.gates() or act not in ("auf", "stopp", "zu", "fuss"):
         raise HTTPException(status_code=404, detail="Unbekanntes Tor oder Befehl")
     try:
         r = smart_gates.command(f"{_gate_smart.PREFIX}{gate}:{act}", p["name"])
@@ -1495,7 +1515,7 @@ def gate_smart_command(gate: str, act: str, p=Depends(person)):
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     name = smart_gates.gates()[gate]["name"]
-    word = {"auf": "Auf", "stopp": "Stopp", "zu": "Zu"}[act]
+    word = {"auf": "Auf", "stopp": "Stopp", "zu": "Zu", "fuss": "Fußgänger"}[act]
     why = r.get("why") or ""
     sent = why not in ("fährt schon auf", "ist schon offen", "steht schon", "fährt schon zu", "ist schon zu")
     gp = gate_picos.get(gate)
