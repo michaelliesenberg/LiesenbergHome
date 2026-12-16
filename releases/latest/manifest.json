@@ -1,8 +1,8 @@
 {
  "name": "liesenberg-home-hub",
- "version": "2.66.8",
- "file": "hub-2.66.8.tar.gz",
- "sha256": "ed301c39ce8112ba76bbf12b2e5cfe44e2c5209ee1196e944718f170bc5411bf",
+ "version": "2.66.9",
+ "file": "hub-2.66.9.tar.gz",
+ "sha256": "a6289591116a6f7eb6fba6827a5beaf52b0b9f99a04e019c43d96d0304d32ef6",
  "files": [
   "VERSION",
   "appliance_learn.py",
@@ -60,6 +60,6 @@
   "vacuums.py",
   "wind_gate.py"
  ],
- "notes": "Windschutz Tor: \u22645 % = zu, Sperre nach Wind-Schlie\u00dfen h\u00e4lt (nur Befehl/Motorlauf hebt sie auf), Pico-Probe \u00f6ffnen\u2192anhalten\u2192zufahren mit Endpr\u00fcfung, Mitteilung mit Endstellung (Thema Tor), Windschwelle 50 km/h (gespeicherte 40 \u2192 50)",
- "created": 1796905288
+ "notes": "HomePod: keine offenen Verbindungen mehr (Hub hing)",
+ "created": 1797428794
 }

@@ -35,6 +35,7 @@ class Music:
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
         self.configs = {}      # id → pyatv config
         self.conns = {}        # id → verbundenes Gerät
+        self._locks = {}       # id → asyncio.Lock für _conn
         self.status = {}       # id → dict für die App
         self.error = None
         self.schedules = self._load()
@@ -67,14 +68,18 @@ class Music:
                       address=str(c.address))
 
     async def _conn(self, did):
-        if did in self.conns:
-            return self.conns[did]
-        conf = self.configs.get(did)
-        if not conf:
-            raise KeyError(did)
-        atv = await pyatv.connect(conf, self.loop)
-        self.conns[did] = atv
-        return atv
+        # eine Sperre pro Lautsprecher: parallele Abfragen dürfen keine zweite Verbindung öffnen
+        # (sonst bleiben die alten offen und der Hub läuft in „Too many open files")
+        lock = self._locks.setdefault(did, asyncio.Lock())
+        async with lock:
+            if did in self.conns:
+                return self.conns[did]
+            conf = self.configs.get(did)
+            if not conf:
+                raise KeyError(did)
+            atv = await pyatv.connect(conf, self.loop)
+            self.conns[did] = atv
+            return atv
 
     async def _drop(self, did):
         atv = self.conns.pop(did, None)
