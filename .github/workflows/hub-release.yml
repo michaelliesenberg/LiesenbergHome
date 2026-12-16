@@ -1,0 +1,46 @@
+# Hub-Release ohne Mac: sobald hub/VERSION auf main höher ist als releases/latest,
+# wird das Paket gebaut, mit HUB_SIGNING_KEY signiert und nach releases/latest committet.
+# Die Pis holen es dann (alle 6 h bzw. „Aktualisieren“ in der App).
+name: Hub-Release
+on:
+  push:
+    branches: [main]
+    paths: [hub/**]
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Text für die App (optional)
+        required: false
+concurrency: { group: hub-release, cancel-in-progress: false }
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Neue Version?
+        id: v
+        run: |
+          new=$(tr -d '[:space:]' < hub/VERSION)
+          old=$(python3 -c "import json;print(json.load(open('releases/latest/manifest.json'))['version'])" 2>/dev/null || echo 0.0.0)
+          newer=$(python3 -c "import sys;t=lambda v:tuple(int(x) for x in v.split('.'));print('true' if t(sys.argv[1])>t(sys.argv[2]) else 'false')" "$new" "$old")
+          echo "new=$new" >> "$GITHUB_OUTPUT"; echo "newer=$newer" >> "$GITHUB_OUTPUT"
+          echo "hub/VERSION=$new, releases/latest=$old, neuer=$newer"
+      - name: Bauen und signieren
+        if: steps.v.outputs.newer == 'true'
+        env:
+          HUB_SIGNING_KEY: ${{ secrets.HUB_SIGNING_KEY }}
+          NOTES_INPUT: ${{ github.event.inputs.notes }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          export HUB_RELEASE_NOTES="${NOTES_INPUT:-$(printf '%s' "$COMMIT_MSG" | head -1)}"
+          bash tools/hub-release.sh
+      - name: Veröffentlichen
+        if: steps.v.outputs.newer == 'true'
+        run: |
+          git config user.name "hub-release-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add releases/latest
+          git commit -m "Release Hub ${{ steps.v.outputs.new }}"
+          git push origin HEAD:main

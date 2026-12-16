@@ -8,9 +8,13 @@ SERVICE=liesenberg-home
 PORT=8080
 REPO=https://github.com/michaelliesenberg/LiesenbergHome
 BRANCH=main
-# Signierte Updates: nur Pakete mit gültiger Ed25519-Signatur dieses Schlüssels werden installiert.
-# Der private Schlüssel liegt nur auf Michaels Mac (tools/hub-release.sh).
-PUBKEY='-----BEGIN PUBLIC KEY-----
+# Signierte Updates: nur Pakete mit gültiger Ed25519-Signatur eines dieser Schlüssel werden installiert.
+#   PUBKEY_CI  – GitHub Actions (.github/workflows/hub-release.yml, Geheimnis HUB_SIGNING_KEY) – der normale Weg
+#   PUBKEY_MAC – alter Schlüssel auf Michaels Mac (~/.liesenberg-home/release-signing.key), Notfall/Übergang
+PUBKEY_CI='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAowvvMrqo0wD8/hCKtmrGHHm1V7QtG3RO9KG4AUkDrQk=
+-----END PUBLIC KEY-----'
+PUBKEY_MAC='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAjwlTSyEpnUsrAM+7tiOCBjk1Hv32Y35Y7ymRl198eCA=
 -----END PUBLIC KEY-----'
 # Woher Pakete kommen (manifest.json, manifest.sig, hub-<ver>.tar.gz). Leer = nur lokal abgelegte Pakete.
@@ -82,11 +86,13 @@ case "${1:-}" in
     # Signatur + Prüfsumme prüfen; bei release-install: sichern, installieren, Gesundheitscheck, sonst zurückrollen
     m="$INCOMING/manifest.json"; sig="$INCOMING/manifest.sig"
     [ -f "$m" ] && [ -f "$sig" ] || { echo '{"available":false,"reason":"kein Paket"}'; exit 0; }
-    pub=$(mktemp); printf '%s\n' "$PUBKEY" > "$pub"; rawsig=$(mktemp); base64 -d < "$sig" > "$rawsig" 2>/dev/null
-    if ! openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$m" -sigfile "$rawsig" >/dev/null 2>&1; then
-      rm -f "$pub" "$rawsig"; echo '{"available":false,"reason":"Signatur ungültig – Paket wird ignoriert"}'; exit 1
-    fi
+    pub=$(mktemp); rawsig=$(mktemp); base64 -d < "$sig" > "$rawsig" 2>/dev/null; sigok=false
+    for key in "$PUBKEY_CI" "$PUBKEY_MAC"; do
+      printf '%s\n' "$key" > "$pub"
+      openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$m" -sigfile "$rawsig" >/dev/null 2>&1 && { sigok=true; break; }
+    done
     rm -f "$pub" "$rawsig"
+    [ "$sigok" = true ] || { echo '{"available":false,"reason":"Signatur ungültig – Paket wird ignoriert"}'; exit 1; }
     eval "$(python3 - "$m" <<'PY'
 import json, re, shlex, sys
 d = json.load(open(sys.argv[1]))

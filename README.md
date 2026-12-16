@@ -87,3 +87,13 @@ hub/      Python-Hub (FastAPI) – install.sh, Einrichtungsseite, Geräte-Anbind
 - Garagentore, Tore und Türöffner sind Gästen nie zugänglich und lösen per Siri nur bei entsperrtem iPhone aus.
 
 Fragen, Fehler, Wünsche: [Issues](https://github.com/michaelliesenberg/LiesenbergHome/issues).
+
+
+## Hub-Releases (ohne Mac)
+
+1. Änderung in `hub/` machen und `hub/VERSION` erhöhen (z. B. 2.66.9 → 2.66.10), auf `main` bringen.
+2. GitHub Actions (`.github/workflows/hub-release.yml`) baut das Paket, signiert es mit dem Geheimnis
+   `HUB_SIGNING_KEY` und legt es nach `releases/latest/`. Die erste Zeile der Commit-Nachricht wird zum Text in der App.
+3. Die Pis holen es alle 6 h (oder „Aktualisieren“ in der App) und installieren nur gültig signierte Pakete.
+
+`hub/hubctl` vertraut zwei Schlüsseln: `PUBKEY_CI` (GitHub Actions) und `PUBKEY_MAC` (alter Mac-Schlüssel, Notfall).
