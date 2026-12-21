@@ -1,8 +1,8 @@
 {
  "name": "liesenberg-home-hub",
- "version": "2.66.9",
- "file": "hub-2.66.9.tar.gz",
- "sha256": "a6289591116a6f7eb6fba6827a5beaf52b0b9f99a04e019c43d96d0304d32ef6",
+ "version": "2.66.10",
+ "file": "hub-2.66.10.tar.gz",
+ "sha256": "173b95528fb9f4e5facae44c063a2f6b4261d3619bbfbf532679a9ec51a2ab82",
  "files": [
   "VERSION",
   "appliance_learn.py",
@@ -60,6 +60,6 @@
   "vacuums.py",
   "wind_gate.py"
  ],
- "notes": "HomePod: keine offenen Verbindungen mehr (Hub hing)",
- "created": 1797428794
+ "notes": "Hub 2.66.10: Deadlock Tor-Pico behoben (#2)",
+ "created": 1797875719
 }
