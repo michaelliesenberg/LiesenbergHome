@@ -202,11 +202,13 @@ class GatePico:
         return bool(self.active() and self.last_ok and self.fails < OFFLINE_AFTER and now - self.last_ok <= FRESH)
 
     def feedback(self):
-        """Für GateModel.estimate(): echte Stellung, solange der Pico online ist und eine klare Antwort hat."""
-        with self._lock:
-            if not self.online() or not self.derived:
-                return None
-            return feedback_of(self.derived)
+        """Für GateModel.estimate(): echte Stellung, solange der Pico online ist und eine klare Antwort hat.
+        Bewusst OHNE self._lock: estimate() hält schon die GateModel-Sperre, poll_once() hält diese Sperre und ruft
+        model.sync() – mit Sperre hier blockieren sich beide gegenseitig (Deadlock, Hub hängt)."""
+        d = self.derived                                  # eine Referenz lesen ist atomar
+        if not self.online() or not d:
+            return None
+        return feedback_of(d)
 
     # ---- Abfragen
     def _attach(self):
